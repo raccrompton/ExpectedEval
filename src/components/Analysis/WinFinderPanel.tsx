@@ -161,7 +161,7 @@ export function WinFinderPanel({ positions, onNavigate }: WinFinderPanelProps) {
       {hasResult && result && (
         <div className="wf-results" data-testid="wf-results">
           {result.positions.length === 0 ? (
-            <div className="wf-empty">
+            <div className="wf-empty" data-testid="wf-empty">
               No significant disagreements found in this game.
             </div>
           ) : (

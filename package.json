@@ -23,7 +23,9 @@
     "test:engines:verbose": "npx tsx scripts/test-engines.ts --verbose",
     "test:ew": "npx tsx scripts/test-ew.ts",
     "test:ew:verbose": "npx tsx scripts/test-ew.ts --verbose",
-    "test:timing": "npx tsx scripts/test-timing-report.ts"
+    "test:timing": "npx tsx scripts/test-timing-report.ts",
+    "bench:winfinder": "node scripts/benchmark-winfinder.mjs",
+    "bench:verify": "node scripts/verify-winfinder-equivalence.mjs"
   },
   "dependencies": {
     "chessground": "^9.1.1",

@@ -11,12 +11,11 @@
  * - Result state management
  */
 
-import { useState, useCallback, useRef } from 'react'
+import { useState, useCallback, useRef, useEffect } from 'react'
 import { useEngines } from '@/contexts'
 import { logEngineMemory } from '@/core/engine'
 import {
   analyzeGameForDisagreements,
-  type PositionDisagreement,
   type WinFinderResult,
   type WinFinderConfig,
   type PositionInput,
@@ -27,6 +26,35 @@ import {
  * Win Finder calculation status states.
  */
 export type WinFinderStatus = 'idle' | 'analyzing' | 'complete' | 'error'
+
+/**
+ * Window augmentation used by the real-browser benchmark harness
+ * (scripts/benchmark-winfinder.mjs) to read the raw result of the most
+ * recent completed Win Finder analysis. The harness opts in by setting
+ * `__expectedEvalBenchmarkMode = true` via an init script.
+ */
+type WindowWithWinFinderResult = Window & {
+  __expectedEvalBenchmarkMode?: boolean
+  __lastWinFinderResult?: WinFinderResult
+}
+
+/**
+ * Publish (or clear) the last Win Finder result on `window` for benchmarking.
+ * Only active when the benchmark harness has explicitly opted in, so normal
+ * sessions never retain results on `window`. No-op during SSR.
+ */
+function publishLastWinFinderResult(value: WinFinderResult | undefined): void {
+  if (typeof window === 'undefined') return
+  const w = window as WindowWithWinFinderResult
+  if (w.__expectedEvalBenchmarkMode !== true) return
+  w.__lastWinFinderResult = value
+}
+
+/** Remove any published benchmark result from `window`. No-op during SSR. */
+function clearLastWinFinderResult(): void {
+  if (typeof window === 'undefined') return
+  delete (window as WindowWithWinFinderResult).__lastWinFinderResult
+}
 
 /**
  * Progress information during analysis.
@@ -49,6 +77,7 @@ export interface UseWinFinderReturn {
   /** Error if calculation failed */
   error: Error | null
   /** Trigger analysis for given positions */
+  // eslint-disable-next-line no-unused-vars -- parameter names in a function type
   analyze: (positions: PositionInput[], config?: Partial<WinFinderConfig>) => Promise<void>
   /** Reset to idle state */
   reset: () => void
@@ -91,6 +120,9 @@ export function useWinFinder(): UseWinFinderReturn {
   const [progress, setProgress] = useState<WinFinderProgress | null>(null)
   const [error, setError] = useState<Error | null>(null)
 
+  // Never leave a published benchmark result on `window` after unmount.
+  useEffect(() => clearLastWinFinderResult, [])
+
   // Track if we're currently analyzing to prevent duplicate calls
   const isAnalyzingRef = useRef(false)
   // Track if analysis should be cancelled
@@ -114,6 +146,9 @@ export function useWinFinder(): UseWinFinderReturn {
         return
       }
 
+      // Clear any previously published result as soon as a new analysis starts
+      publishLastWinFinderResult(undefined)
+
       // Check Maia readiness (Stockfish is lazily loaded below)
       if (!stockfish || !maia || !isInitialized) {
         setError(new Error('Engines not ready'))
@@ -123,11 +158,13 @@ export function useWinFinder(): UseWinFinderReturn {
 
       // Handle empty positions
       if (positions.length === 0) {
-        setResult({
+        const emptyResult: WinFinderResult = {
           positions: [],
           analyzedPositions: 0,
           calculationTimeMs: 0,
-        })
+        }
+        publishLastWinFinderResult(emptyResult)
+        setResult(emptyResult)
         setStatus('complete')
         return
       }
@@ -185,6 +222,7 @@ export function useWinFinder(): UseWinFinderReturn {
           return
         }
 
+        publishLastWinFinderResult(winFinderResult)
         setResult(winFinderResult)
         setStatus('complete')
         logEngineMemory('winfinder-end')
@@ -211,6 +249,7 @@ export function useWinFinder(): UseWinFinderReturn {
    */
   const reset = useCallback(() => {
     shouldCancelRef.current = true
+    publishLastWinFinderResult(undefined)
     setResult(null)
     setStatus('idle')
     setProgress(null)
