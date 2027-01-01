@@ -26,8 +26,8 @@
 
 import type { MaiaAdapter, MaiaConfig, MaiaEvaluation } from './types'
 import { DEFAULT_EW_CONFIG } from '../analysis/types'
-import { preprocessMaia3 } from './maia3/tensor'
-import { processMaia3Outputs } from './maia3/processOutputs'
+import { boardToMaia3Tokens, normalizeMaia3Fen, preprocessMaia3 } from './maia3/tensor'
+import { processMaia3Outputs, processMaia3Value } from './maia3/processOutputs'
 
 /**
  * Default URL for the Maia 3 ONNX model file.
@@ -44,9 +44,14 @@ const INIT_TIMEOUT_MS = 60_000
 /** Timeout (ms) for a single inference request. */
 const INFERENCE_TIMEOUT_MS = 30_000
 
+interface InferenceResult {
+  logitsMove?: ArrayBuffer
+  logitsValue: ArrayBuffer
+}
+
 /** Shape of a pending inference request awaiting a worker response. */
 interface PendingInference {
-  resolve: (_result: { logitsMove: ArrayBuffer; logitsValue: ArrayBuffer }) => void
+  resolve: (_result: InferenceResult) => void
   reject: (_err: Error) => void
 }
 
@@ -225,7 +230,7 @@ export class RealMaia implements MaiaAdapter {
             const pending = this.pendingInferences.get(id)
             if (pending) {
               pending.resolve({
-                logitsMove: msg.logitsMove as ArrayBuffer,
+                logitsMove: msg.logitsMove as ArrayBuffer | undefined,
                 logitsValue: msg.logitsValue as ArrayBuffer,
               })
               this.pendingInferences.delete(id)
@@ -275,7 +280,8 @@ export class RealMaia implements MaiaAdapter {
     eloSelfs: Float32Array,
     eloOppos: Float32Array,
     batchSize: number,
-  ): Promise<{ logitsMove: ArrayBuffer; logitsValue: ArrayBuffer }> {
+    valueOnly: boolean,
+  ): Promise<InferenceResult> {
     if (!this.worker) {
       return Promise.reject(new Error('Maia worker not initialised. Call init() first.'))
     }
@@ -315,10 +321,57 @@ export class RealMaia implements MaiaAdapter {
           eloSelfs: eloSelfs.buffer,
           eloOppos: eloOppos.buffer,
           batchSize,
+          valueOnly,
         },
         [tokens.buffer, eloSelfs.buffer, eloOppos.buffer],
       )
     })
+  }
+
+  private assertReady(): void {
+    if (!this.ready) {
+      throw new Error('Maia is not ready — call init() and await it first.')
+    }
+  }
+
+  private async inferBatch(fens: string[], config: Partial<MaiaConfig> | undefined, valueOnly: boolean) {
+    const eloLevel = config?.eloLevel ?? DEFAULT_EW_CONFIG.maiaLevel
+    const masks: Float32Array[] = []
+
+    // Concatenate all board tokens into one flat array (batchSize * 64 * 12)
+    const TOKENS_PER_POSITION = 64 * 12
+    const combined = new Float32Array(fens.length * TOKENS_PER_POSITION)
+    for (let i = 0; i < fens.length; i++) {
+      if (valueOnly) {
+        combined.set(boardToMaia3Tokens(normalizeMaia3Fen(fens[i])), i * TOKENS_PER_POSITION)
+      } else {
+        const { boardTokens, legalMoves } = preprocessMaia3(fens[i])
+        combined.set(boardTokens, i * TOKENS_PER_POSITION)
+        masks.push(legalMoves)
+      }
+    }
+
+    // Build ELO arrays — same ELO for self and opponent for all items
+    const eloSelfs = new Float32Array(fens.length).fill(eloLevel)
+    const eloOppos = new Float32Array(fens.length).fill(eloLevel)
+
+    // Single worker round-trip for the whole batch
+    const { logitsMove, logitsValue } = await this.runInference(
+      combined,
+      eloSelfs,
+      eloOppos,
+      fens.length,
+      valueOnly,
+    )
+
+    return { logitsMove, values: new Float32Array(logitsValue), masks, eloLevel }
+  }
+
+  async predictValuesBatch(fens: string[], config?: Partial<MaiaConfig>): Promise<number[]> {
+    this.assertReady()
+    if (!fens.length) return []
+    const { values } = await this.inferBatch(fens, config, true)
+    return fens.map((fen, i) => processMaia3Value(fen, values.subarray(i * 3, i * 3 + 3)))
   }
 
   /**
@@ -333,38 +386,11 @@ export class RealMaia implements MaiaAdapter {
    * @returns Move probabilities and win probability for each position, in input order
    */
   async predictBatch(fens: string[], config?: Partial<MaiaConfig>): Promise<MaiaEvaluation[]> {
-    if (!this.ready) {
-      throw new Error('Maia is not ready — call init() and await it first.')
-    }
-
-    if (fens.length === 0) return []
-
-    const eloLevel = config?.eloLevel ?? DEFAULT_EW_CONFIG.maiaLevel
-
-    // Preprocess every position — keep tokens and legal-move masks together
-    const preprocessed = fens.map((fen) => preprocessMaia3(fen))
-
-    // Concatenate all board tokens into one flat array (batchSize * 64 * 12)
-    const TOKENS_PER_POSITION = 64 * 12
-    const combined = new Float32Array(fens.length * TOKENS_PER_POSITION)
-    for (let i = 0; i < preprocessed.length; i++) {
-      combined.set(preprocessed[i].boardTokens, i * TOKENS_PER_POSITION)
-    }
-
-    // Build ELO arrays — same ELO for self and opponent for all items
-    const eloSelfs = new Float32Array(fens.length).fill(eloLevel)
-    const eloOppos = new Float32Array(fens.length).fill(eloLevel)
-
-    // Single worker round-trip for the whole batch
-    const { logitsMove, logitsValue } = await this.runInference(
-      combined,
-      eloSelfs,
-      eloOppos,
-      fens.length,
-    )
-
+    this.assertReady()
+    if (!fens.length) return []
+    const { logitsMove, values: valueLogitsAll, masks, eloLevel } = await this.inferBatch(fens, config, false)
+    if (!logitsMove) throw new Error('Maia worker omitted policy logits')
     const moveLogitsAll = new Float32Array(logitsMove)
-    const valueLogitsAll = new Float32Array(logitsValue)
 
     // Slice per-item and decode
     const MOVE_LOGITS_PER_ITEM = 4352
@@ -379,7 +405,7 @@ export class RealMaia implements MaiaAdapter {
         i * VALUE_LOGITS_PER_ITEM,
         (i + 1) * VALUE_LOGITS_PER_ITEM,
       )
-      const { policy, value } = processMaia3Outputs(fen, moveSlice, valueSlice, preprocessed[i].legalMoves)
+      const { policy, value } = processMaia3Outputs(fen, moveSlice, valueSlice, masks[i])
       return { policy, value, eloLevel }
     })
   }

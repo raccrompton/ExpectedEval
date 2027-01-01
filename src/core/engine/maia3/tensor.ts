@@ -247,6 +247,18 @@ export function mirrorFEN(fen: string): string {
 // Main preprocessing entry point
 // ---------------------------------------------------------------------------
 
+export function normalizeMaia3Fen(fen: string): string {
+  const activeColor = fen.split(' ')[1]
+
+  if (activeColor !== 'w' && activeColor !== 'b') {
+    throw new Error(`Invalid FEN (unexpected active color "${activeColor}"): ${fen}`)
+  }
+
+  // Mirror Black-to-move positions so the model always sees White to move
+  const isBlackTurn = activeColor === 'b'
+  return isBlackTurn ? mirrorFEN(fen) : fen
+}
+
 /**
  * Preprocesses a FEN position for Maia 3 inference.
  *
@@ -262,15 +274,7 @@ export function preprocessMaia3(fen: string): {
   boardTokens: Float32Array
   legalMoves: Float32Array
 } {
-  const activeColor = fen.split(' ')[1]
-
-  if (activeColor !== 'w' && activeColor !== 'b') {
-    throw new Error(`Invalid FEN (unexpected active color "${activeColor}"): ${fen}`)
-  }
-
-  // Mirror Black-to-move positions so the model always sees White to move
-  const isBlackTurn = activeColor === 'b'
-  const normalizedFen = isBlackTurn ? mirrorFEN(fen) : fen
+  const normalizedFen = normalizeMaia3Fen(fen)
 
   // Build (64, 12) board token tensor
   const boardTokens = boardToMaia3Tokens(normalizedFen)
