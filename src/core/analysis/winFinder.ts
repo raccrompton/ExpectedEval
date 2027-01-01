@@ -470,6 +470,25 @@ export async function analyzeGameForDisagreements(
     }
   }
 
+  // Main retried a position once after a plain 'cancelled' error from
+  // either engine. SF retries live in prepare(); this is the Maia half. It
+  // reuses the finished SF result, so it never starts a second SF search
+  // while the next position's prefetch is running. Caller cancellation
+  // (checked before and after the yield) is never retried.
+  async function maiaValues(prepared: PreparedPosition, minimum: number, index: number) {
+    try {
+      return await qualifyingValues(prepared, maia, config, minimum, checkCancel)
+    } catch (error) {
+      if (error instanceof WinFinderCancelledError || isCancelled?.() || !String(error).includes('cancelled')) {
+        throw error
+      }
+      console.warn(`[WinFinder] Position ${index} cancelled, retrying...`)
+      await yieldToUI()
+      checkCancel()
+      return qualifyingValues(prepared, maia, config, minimum, checkCancel)
+    }
+  }
+
   let pending: Promise<PreparedPosition | undefined> | undefined
   try {
     for (const [i, pos] of positionsToAnalyze.entries()) {
@@ -481,7 +500,7 @@ export async function analyzeGameForDisagreements(
       const minimum = effectiveMinimum(topScores, config, limit)
       if (prepared && canQualify(prepared, minimum)) {
         try {
-          const predictions = qualifyingValues(prepared, maia, config, minimum, checkCancel)
+          const predictions = maiaValues(prepared, minimum, i)
           if (i + 1 < positionsToAnalyze.length && !isCancelled?.()) {
             pending = prepare(i + 1)
           }

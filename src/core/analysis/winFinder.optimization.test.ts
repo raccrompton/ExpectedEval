@@ -6,6 +6,7 @@ import { createMockMaia, createMockStockfish } from '../engine/mock'
 import { applyMove, uciToSan } from './treeBuilder'
 import { analyzeGameForDisagreements, analyzePositionForDisagreement, DEFAULT_WIN_FINDER_CONFIG } from './winFinder'
 import { winFinderValues } from './winFinderValues'
+import { mainAnalyzeGameForDisagreements } from './winFinder.mainReference'
 import type { PositionInput, WinFinderConfig } from './winFinder'
 import type { MaiaAdapter, StockfishAdapter } from '../engine/types'
 
@@ -87,19 +88,19 @@ describe('Win Finder game optimization', () => {
     const opts = { ...config, minDisagreement: 0, skipFirstPly: 1, maxResults: 3 }
     const value = (fen: string) => [...fen].reduce((v, c) => (v * 31 + c.charCodeAt(0)) % 101, 0) / 100
     maia.predictBatch = async fens => fens.map(fen => ({ policy: {}, eloLevel: 1500, value: value(fen) }))
-    const reference = []
-    for (const pos of positions.slice(1)) {
-      const full = await analyzePositionForDisagreement(pos.fen, pos.ply, sf, maia, opts)
+    // Reference is main's copied algorithm, not the refactored helpers.
+    const everything = await mainAnalyzeGameForDisagreements(positions, { ...opts, maxResults: Infinity }, sf, maia)
+    for (const full of everything.positions) {
       for (const move of full.allMoves) {
-        expect(move.move).toBe(uciToSan(pos.fen, move.uci))
-        expect(move.maiaWinrate).toBe(1 - value(applyMove(pos.fen, move.uci)!))
+        expect(move.move).toBe(uciToSan(full.fen, move.uci))
+        expect(move.maiaWinrate).toBe(1 - value(applyMove(full.fen, move.uci)!))
       }
-      reference.push({ ...full, ...pos })
     }
-    reference.sort((a, b) => b.disagreementScore - a.disagreementScore)
+    const reference = await mainAnalyzeGameForDisagreements(positions, opts, sf, maia)
     const result = await analyzeGameForDisagreements(positions, opts, sf, maia)
     expect(result.analyzedPositions).toBe(4)
-    expect(result.positions).toStrictEqual(reference.slice(0, opts.maxResults))
+    expect(reference.positions).toHaveLength(opts.maxResults)
+    expect(result.positions).toStrictEqual(reference.positions)
   })
 
   it('deduplicates, restores order, isolates adapters and ELOs, and limits batch size', async () => {
@@ -224,6 +225,71 @@ describe('Win Finder game optimization', () => {
   })
 })
 
+describe('Win Finder transient Maia cancellation', () => {
+  // Four positions with minDisagreement 0, so every one must be returned.
+  // Distinct FENs so the branch's value cache cannot hide a Maia call.
+  const positions: PositionInput[] = ['e2e4', 'e7e5', 'g1f3']
+    .reduce((acc, uci) => [...acc, applyMove(acc.at(-1)!, uci)!], [INITIAL_FEN])
+    .map((fen, ply) => ({ fen, ply, path: [ply] }))
+  const opts = { ...config, minDisagreement: 0 }
+
+  // Slow SF so the prefetched search is still running while Maia retries,
+  // and Maia batches that reject with a plain 'cancelled' on chosen calls.
+  async function adapters(failOn: number[], onFail?: () => void) {
+    const { sf, maia } = await engines()
+    const evaluate = sf.evaluate.bind(sf)
+    let active = 0
+    let peak = 0
+    sf.evaluate = async (fen, evalOpts) => {
+      peak = Math.max(peak, ++active)
+      try {
+        await new Promise(resolve => setTimeout(resolve, 5))
+        return await evaluate(fen, evalOpts)
+      } finally {
+        active--
+      }
+    }
+    const original = maia.predictBatch.bind(maia)
+    let calls = 0
+    const predict = vi.spyOn(maia, 'predictBatch').mockImplementation(async (fens, maiaOpts) => {
+      if (failOn.includes(++calls)) {
+        onFail?.()
+        throw new Error('cancelled')
+      }
+      return original(fens, maiaOpts)
+    })
+    return { sf, maia, predict, stats: () => ({ active, peak }) }
+  }
+
+  const strip = ({ positions: found, analyzedPositions }: { positions: unknown[]; analyzedPositions: number }) =>
+    ({ positions: found, analyzedPositions })
+
+  it.each([[[1]], [[2]], [[4]], [[2, 3]]])('matches main when Maia batch calls %j reject with cancelled', async failOn => {
+    const main = await adapters(failOn)
+    const expected = await mainAnalyzeGameForDisagreements(positions, opts, main.sf, main.maia)
+    const branch = await adapters(failOn)
+    const result = await analyzeGameForDisagreements(positions, opts, branch.sf, branch.maia)
+    expect(strip(result)).toStrictEqual(strip(expected))
+    // A single transient failure is retried; two in a row drop that position.
+    expect(result.positions).toHaveLength(failOn.length === 1 ? 4 : 3)
+    expect(branch.predict).toHaveBeenCalledTimes(positions.length + 1)
+    expect(main.predict).toHaveBeenCalledTimes(positions.length + 1)
+    expect(branch.stats().peak).toBe(1)
+  })
+
+  it('does not retry Maia when the caller cancelled, and drains the pending SF search', async () => {
+    let cancelled = false
+    const branch = await adapters([2], () => { cancelled = true })
+    let activeAtSettle = -1
+    const result = await analyzeGameForDisagreements(positions, opts, branch.sf, branch.maia, undefined,
+      () => cancelled).finally(() => { activeAtSettle = branch.stats().active })
+    expect(result.positions).toHaveLength(1)
+    expect(branch.predict).toHaveBeenCalledTimes(2)
+    expect(activeAtSettle).toBe(0)
+    expect(branch.stats().peak).toBe(1)
+  })
+})
+
 describe('Win Finder Top-K threshold tightening', () => {
   // Repeated FENs at different plies produce exact score ties; the unique
   // tail is only reachable for Maia if Top-K pruning does not skip it.
@@ -262,14 +328,8 @@ describe('Win Finder Top-K threshold tightening', () => {
     const { sf, maia } = adapters()
     await sf.init()
     await maia.init()
-    const analyzed = []
-    for (const pos of positions.filter(p => p.ply >= opts.skipFirstPly)) {
-      const full = await analyzePositionForDisagreement(pos.fen, pos.ply, sf, maia, opts)
-      analyzed.push({ ...full, path: pos.path, playedMove: pos.playedMove })
-    }
-    return analyzed.filter(r => r.disagreementScore >= opts.minDisagreement)
-      .sort((a, b) => b.disagreementScore - a.disagreementScore)
-      .slice(0, opts.maxResults)
+    // main's copied, unpruned algorithm (no shared ranking code).
+    return (await mainAnalyzeGameForDisagreements(positions, opts, sf, maia)).positions
   }
 
   it.each([
