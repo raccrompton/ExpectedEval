@@ -9,7 +9,7 @@
 import * as fs from 'fs'
 import * as path from 'path'
 
-const TEST_RESULTS_DIR = path.join(__dirname, '../test-results')
+export const TEST_RESULTS_DIR = path.join(__dirname, '../test-results')
 
 interface UnitTestResult {
   numTotalTests: number
@@ -34,19 +34,25 @@ interface E2ETestResult {
     startTime: string
     duration: number
   }
-  suites: Array<{
+  suites: E2ESuite[]
+}
+
+interface E2ESuite {
+  title: string
+  file: string
+  specs?: Array<{
     title: string
-    file: string
-    specs: Array<{
-      title: string
-      ok: boolean
-      tests: Array<{
-        projectName: string
-        duration: number
-        status: string
-      }>
+    ok: boolean
+    tests: Array<{
+      projectName: string
+      status: string
+      // Playwright reports durations per attempt in results[]
+      results?: Array<{ duration: number; status?: string }>
+      duration?: number
     }>
   }>
+  // Nested describe() blocks
+  suites?: E2ESuite[]
 }
 
 function formatDuration(ms: number): string {
@@ -117,6 +123,41 @@ function parseUnitTests(): void {
   }
 }
 
+export interface E2ESpecTiming {
+  title: string
+  file: string
+  duration: number
+  ok: boolean
+}
+
+/** Flatten Playwright JSON report specs into timings, slowest first. */
+export function collectE2ESpecTimings(data: E2ETestResult): E2ESpecTiming[] {
+  const specTimings: E2ESpecTiming[] = []
+
+  const visit = (suite: E2ESuite): void => {
+    for (const spec of suite.specs ?? []) {
+      const totalDuration = spec.tests.reduce((sum, t) => {
+        // Sum across retries; fall back to a top-level duration if present
+        const d = t.results?.length
+          ? t.results.reduce((acc, r) => acc + (r.duration ?? 0), 0)
+          : (t.duration ?? 0)
+        return sum + d
+      }, 0)
+      specTimings.push({
+        title: spec.title,
+        file: path.basename(suite.file),
+        duration: totalDuration,
+        ok: spec.ok,
+      })
+    }
+    for (const child of suite.suites ?? []) visit(child)
+  }
+  for (const suite of data.suites) visit(suite)
+
+  // Sort by duration (slowest first)
+  return specTimings.sort((a, b) => b.duration - a.duration)
+}
+
 function parseE2ETests(): void {
   const filePath = path.join(TEST_RESULTS_DIR, 'e2e-tests.json')
   if (!fs.existsSync(filePath)) {
@@ -132,28 +173,7 @@ function parseE2ETests(): void {
   console.log(`Run at: ${new Date(data.stats.startTime).toLocaleString()}`)
   console.log('')
 
-  // Collect all specs with timing
-  const specTimings: Array<{
-    title: string
-    file: string
-    duration: number
-    ok: boolean
-  }> = []
-
-  for (const suite of data.suites) {
-    for (const spec of suite.specs) {
-      const totalDuration = spec.tests.reduce((sum, t) => sum + t.duration, 0)
-      specTimings.push({
-        title: spec.title,
-        file: path.basename(suite.file),
-        duration: totalDuration,
-        ok: spec.ok,
-      })
-    }
-  }
-
-  // Sort by duration (slowest first)
-  specTimings.sort((a, b) => b.duration - a.duration)
+  const specTimings = collectE2ESpecTimings(data)
 
   console.log('Test Specs (slowest first):')
   console.log('─'.repeat(60))
@@ -168,12 +188,14 @@ function parseE2ETests(): void {
   }
 }
 
-// Main
-const args = process.argv.slice(2)
-const showUnit = args.includes('--unit') || args.includes('--all') || args.length === 0
-const showE2E = args.includes('--e2e') || args.includes('--all') || args.length === 0
+// Main (only when executed directly, not when imported by tests)
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename)) {
+  const args = process.argv.slice(2)
+  const showUnit = args.includes('--unit') || args.includes('--all') || args.length === 0
+  const showE2E = args.includes('--e2e') || args.includes('--all') || args.length === 0
 
-if (showUnit) parseUnitTests()
-if (showE2E) parseE2ETests()
+  if (showUnit) parseUnitTests()
+  if (showE2E) parseE2ETests()
 
-console.log('')
+  console.log('')
+}
