@@ -271,6 +271,9 @@ export interface MaiaAdapter {
    */
   predictBatch(_fens: string[], _config?: Partial<MaiaConfig>): Promise<MaiaEvaluation[]>
 
+  /** Same values and order as predictBatch, without constructing policies. */
+  predictValuesBatch?(_fens: string[], _config?: Partial<MaiaConfig>): Promise<number[]>
+
   /**
    * Clean up resources. Call when done with the engine.
    */
