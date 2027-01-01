@@ -1,27 +1,25 @@
-import { describe, it, expect } from 'vitest'
-import { RealMaia } from '../maia'
+// @vitest-environment node
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { NodeMaia } from '../maia.node'
 
-const RUN = process.env.RUN_MAIA3_ENGINE_TESTS === '1'
-const d = RUN ? describe : describe.skip
+const WHITE_UP = '4k3/8/8/8/8/8/8/3QK3'
+const BLACK_UP = '3qk3/8/8/8/8/8/8/4K3'
 
-// White is up a queen.
-const WHITE_WINNING_W = '4k3/8/8/8/8/8/8/3QK3 w - - 0 1'
-const WHITE_WINNING_B = '4k3/8/8/8/8/8/8/3QK3 b - - 0 1'
+describe.runIf(process.env.RUN_MAIA3_ENGINE_TESTS === '1')('Maia 3 value perspective', () => {
+  const maia = new NodeMaia()
 
-d('Maia 3 value perspective', () => {
-  it('value is high for the side that is winning (white to move)', async () => {
-    const maia = new RealMaia()
-    await maia.init()
-    const r = await maia.predict(WHITE_WINNING_W)
-    maia.destroy()
-    expect(r.value).toBeGreaterThan(0.6)
-  })
+  beforeAll(() => maia.init(), 30000)
+  afterAll(() => maia.destroy())
 
-  it('value is low for the side that is losing (black to move)', async () => {
-    const maia = new RealMaia()
-    await maia.init()
-    const r = await maia.predict(WHITE_WINNING_B)
-    maia.destroy()
-    expect(r.value).toBeLessThan(0.4)
+  it.each([
+    [WHITE_UP, 'w', true],
+    [WHITE_UP, 'b', false],
+    [BLACK_UP, 'w', false],
+    [BLACK_UP, 'b', true],
+  ] as const)('%s %s to move, mover ahead: %s', async (board, turn, ahead) => {
+    const fen = `${board} ${turn} - - 0 1`
+    const { value } = await maia.predict(fen, { eloLevel: 1500 })
+    if (ahead) expect(value).toBeGreaterThan(0.6)
+    else expect(value).toBeLessThan(0.4)
   })
 })

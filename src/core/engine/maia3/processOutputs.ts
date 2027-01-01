@@ -3,11 +3,11 @@ import { allPossibleMovesMaia3Reversed, mirrorMove } from './tensor'
 /**
  * Convert Maia 3 raw model outputs into the app's MaiaEvaluation shape.
  *
- * @param fen         position FEN (used for the black-to-move flip)
+ * @param fen         position FEN (used to restore Black’s move coordinates)
  * @param moveLogits  4352-dim policy logits for one position
  * @param valueLogits 3-dim LDW logits: [Loss, Draw, Win] for side-to-move
  * @param legalMoves  legal-move mask Float32Array from preprocessMaia3
- * @returns { policy, value } — value is side-to-move's win probability;
+ * @returns { policy, value } — value is the mover's expected score;
  *          policy maps UCI move -> probability, sorted descending.
  */
 export function processMaia3Outputs(
@@ -23,19 +23,10 @@ export function processMaia3Outputs(
   const expD = Math.exp(valueLogits[1] - maxWdl)
   const expW = Math.exp(valueLogits[2] - maxWdl)
   const sumExp = expL + expD + expW
-  let winProb = (expW + 0.5 * expD) / sumExp
+  const winProb = (expW + 0.5 * expD) / sumExp
 
-  // Black-to-move flip: preprocessMaia3 mirrors black boards to white
-  // perspective before inference, so the model's "Win" is for the mirrored
-  // white side. Flip to restore side-to-move perspective.
-  let black_flag = false
-  if (fen.split(' ')[1] === 'b') {
-    black_flag = true
-    winProb = 1 - winProb
-  }
-
-  // Round to 4 decimal places (matches reference implementation)
-  winProb = Math.round(winProb * 10000) / 10000
+  // Mirroring swaps piece colours, so LDW already describes the original mover.
+  const value = Math.round(winProb * 10000) / 10000
 
   // --- Policy head: softmax over legal moves only ---
   const legalMoveIndices = legalMoves
@@ -43,10 +34,11 @@ export function processMaia3Outputs(
     .filter((index) => index !== -1)
 
   // Map indices to UCI move strings, mirroring for black positions
+  const isBlackTurn = fen.split(' ')[1] === 'b'
   const legalMovesMirrored: string[] = []
   for (const moveIndex of legalMoveIndices) {
     let move = allPossibleMovesMaia3Reversed[moveIndex]
-    if (black_flag) {
+    if (isBlackTurn) {
       move = mirrorMove(move)
     }
     legalMovesMirrored.push(move)
@@ -75,5 +67,5 @@ export function processMaia3Outputs(
       {} as Record<string, number>,
     )
 
-  return { policy: sortedMoveProbs, value: winProb }
+  return { policy: sortedMoveProbs, value }
 }

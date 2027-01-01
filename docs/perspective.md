@@ -20,9 +20,11 @@ Empirical testing (`src/core/engine/perspective.test.ts`) verifies perspective c
 
 ### Maia 3 Value Output
 
-Maia 3 outputs three LDW (loss/draw/win) logits for the side-to-move. `processMaia3Outputs` (in `src/core/engine/maia3/processOutputs.ts`) applies a softmax over these logits to obtain probabilities, then returns the win probability directly for White-to-move positions, or `1 - winProb` (a black-to-move flip) for Black-to-move positions. This ensures the resulting `value` is always in **side-to-move perspective**, matching the existing Maia value convention used by the EW algorithm and the engine panel. The gated test `src/core/engine/maia3/perspective.test.ts` empirically verifies this: it checks that `value > 0.6` when the winning side is to move, and `value < 0.4` when the losing side is to move.
+For Black to move, `preprocessMaia3` mirrors ranks and swaps piece colours. The model's White pieces therefore belong to the original mover. For either colour, `processMaia3Outputs` applies softmax to the loss/draw/win logits and returns the mover's expected score `P(win) + 0.5 × P(draw)`. Only Black's policy moves need to be mirrored back.
 
-**Test file:** `src/core/engine/perspective.test.ts` - run to verify perspective behavior
+EW and Win Finder evaluate positions after a candidate move, so they take `1 - value` to score the candidate for the player who moved. The tree builder independently converts each raw evaluation to the root player's perspective by comparing turns.
+
+Run `RUN_MAIA3_ENGINE_TESTS=1 npm run test:run -- src/core/engine/maia3/perspective.test.ts` to check both colours with and without the extra queen using the bundled model.
 
 ## Engine Evaluation Perspective Conventions
 
