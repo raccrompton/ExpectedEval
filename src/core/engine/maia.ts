@@ -26,8 +26,8 @@
 
 import type { MaiaAdapter, MaiaConfig, MaiaEvaluation } from './types'
 import { DEFAULT_EW_CONFIG } from '../analysis/types'
-import { preprocessMaia3 } from './maia3/tensor'
-import { processMaia3Outputs } from './maia3/processOutputs'
+import { preprocessMaia3, preprocessMaia3TokensOnly } from './maia3/tensor'
+import { processMaia3Outputs, processMaia3ValueOutput } from './maia3/processOutputs'
 
 /**
  * Default URL for the Maia 3 ONNX model file.
@@ -44,9 +44,21 @@ const INIT_TIMEOUT_MS = 60_000
 /** Timeout (ms) for a single inference request. */
 const INFERENCE_TIMEOUT_MS = 30_000
 
+/** Maximum positions per value-only ONNX batch (keeps iOS Safari peak memory bounded). */
+const MAX_VALUE_BATCH_SIZE = 64
+
+/** Number of floats per position in the board tokens tensor (64 squares × 12 piece channels). */
+const TOKENS_PER_POSITION = 64 * 12
+
+/** Number of move logits per position (Maia 3 vocabulary size). */
+const MOVE_LOGITS_PER_ITEM = 4352
+
+/** Number of value logits per position (Loss / Draw / Win). */
+const VALUE_LOGITS_PER_ITEM = 3
+
 /** Shape of a pending inference request awaiting a worker response. */
 interface PendingInference {
-  resolve: (_result: { logitsMove: ArrayBuffer; logitsValue: ArrayBuffer }) => void
+  resolve: (_result: { logitsMove?: ArrayBuffer; logitsValue: ArrayBuffer }) => void
   reject: (_err: Error) => void
 }
 
@@ -225,7 +237,7 @@ export class RealMaia implements MaiaAdapter {
             const pending = this.pendingInferences.get(id)
             if (pending) {
               pending.resolve({
-                logitsMove: msg.logitsMove as ArrayBuffer,
+                logitsMove: msg.logitsMove as ArrayBuffer | undefined,
                 logitsValue: msg.logitsValue as ArrayBuffer,
               })
               this.pendingInferences.delete(id)
@@ -275,7 +287,8 @@ export class RealMaia implements MaiaAdapter {
     eloSelfs: Float32Array,
     eloOppos: Float32Array,
     batchSize: number,
-  ): Promise<{ logitsMove: ArrayBuffer; logitsValue: ArrayBuffer }> {
+    valueOnly = false,
+  ): Promise<{ logitsMove?: ArrayBuffer; logitsValue: ArrayBuffer }> {
     if (!this.worker) {
       return Promise.reject(new Error('Maia worker not initialised. Call init() first.'))
     }
@@ -315,6 +328,7 @@ export class RealMaia implements MaiaAdapter {
           eloSelfs: eloSelfs.buffer,
           eloOppos: eloOppos.buffer,
           batchSize,
+          valueOnly,
         },
         [tokens.buffer, eloSelfs.buffer, eloOppos.buffer],
       )
@@ -345,7 +359,6 @@ export class RealMaia implements MaiaAdapter {
     const preprocessed = fens.map((fen) => preprocessMaia3(fen))
 
     // Concatenate all board tokens into one flat array (batchSize * 64 * 12)
-    const TOKENS_PER_POSITION = 64 * 12
     const combined = new Float32Array(fens.length * TOKENS_PER_POSITION)
     for (let i = 0; i < preprocessed.length; i++) {
       combined.set(preprocessed[i].boardTokens, i * TOKENS_PER_POSITION)
@@ -361,27 +374,85 @@ export class RealMaia implements MaiaAdapter {
       eloSelfs,
       eloOppos,
       fens.length,
+      false,
     )
+
+    if (!logitsMove) {
+      throw new Error('Maia worker omitted logitsMove for full inference request')
+    }
 
     const moveLogitsAll = new Float32Array(logitsMove)
     const valueLogitsAll = new Float32Array(logitsValue)
 
     // Slice per-item and decode
-    const MOVE_LOGITS_PER_ITEM = 4352
-    const VALUE_LOGITS_PER_ITEM = 3
-
     return fens.map((fen, i) => {
-      const moveSlice = moveLogitsAll.slice(
+      const moveSlice = moveLogitsAll.subarray(
         i * MOVE_LOGITS_PER_ITEM,
         (i + 1) * MOVE_LOGITS_PER_ITEM,
       )
-      const valueSlice = valueLogitsAll.slice(
+      const valueSlice = valueLogitsAll.subarray(
         i * VALUE_LOGITS_PER_ITEM,
         (i + 1) * VALUE_LOGITS_PER_ITEM,
       )
       const { policy, value } = processMaia3Outputs(fen, moveSlice, valueSlice, preprocessed[i].legalMoves)
       return { policy, value, eloLevel }
     })
+  }
+
+  /**
+   * Predicts ONLY side-to-move win probabilities for multiple positions.
+   *
+   * Skips legal-move mask construction, ONNX policy-head execution, policy
+   * buffer transfer, and 4352-move softmax decoding — returning bit-identical
+   * values to `predictBatch`. Large inputs are chunked to <= 64 positions to
+   * keep peak memory bounded on iOS Safari.
+   *
+   * @param fens   - Positions in FEN notation
+   * @param config - Configuration (ELO level); defaults to the app's default Maia level
+   * @returns Side-to-move win probabilities (0-1) in input order
+   */
+  async predictValuesBatch(fens: string[], config?: Partial<MaiaConfig>): Promise<number[]> {
+    if (!this.ready) {
+      throw new Error('Maia is not ready — call init() and await it first.')
+    }
+
+    if (fens.length === 0) return []
+
+    const eloLevel = config?.eloLevel ?? DEFAULT_EW_CONFIG.maiaLevel
+    const values = new Array<number>(fens.length)
+
+    for (let offset = 0; offset < fens.length; offset += MAX_VALUE_BATCH_SIZE) {
+      const end = Math.min(offset + MAX_VALUE_BATCH_SIZE, fens.length)
+      const batchSize = end - offset
+
+      // Tokenize board positions only (skip legal-move generation and 4352 mask)
+      const combined = new Float32Array(batchSize * TOKENS_PER_POSITION)
+      for (let i = 0; i < batchSize; i++) {
+        combined.set(preprocessMaia3TokensOnly(fens[offset + i]), i * TOKENS_PER_POSITION)
+      }
+
+      const eloSelfs = new Float32Array(batchSize).fill(eloLevel)
+      const eloOppos = new Float32Array(batchSize).fill(eloLevel)
+
+      const { logitsValue } = await this.runInference(
+        combined,
+        eloSelfs,
+        eloOppos,
+        batchSize,
+        true,
+      )
+
+      const valueLogitsAll = new Float32Array(logitsValue)
+      for (let i = 0; i < batchSize; i++) {
+        const valueSlice = valueLogitsAll.subarray(
+          i * VALUE_LOGITS_PER_ITEM,
+          (i + 1) * VALUE_LOGITS_PER_ITEM,
+        )
+        values[offset + i] = processMaia3ValueOutput(fens[offset + i], valueSlice)
+      }
+    }
+
+    return values
   }
 
   /**

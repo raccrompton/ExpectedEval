@@ -44,8 +44,11 @@ import type { MaiaAdapter, MaiaConfig, MaiaEvaluation } from './types'
 import { DEFAULT_EW_CONFIG } from '../analysis/types'
 
 // Import Maia 3 preprocessing and output processing — pure TS, works in Node
-import { preprocessMaia3 } from './maia3/tensor'
-import { processMaia3Outputs } from './maia3/processOutputs'
+import { preprocessMaia3, preprocessMaia3TokensOnly } from './maia3/tensor'
+import { processMaia3Outputs, processMaia3ValueOutput } from './maia3/processOutputs'
+
+/** Maximum positions per value-only ONNX batch. */
+const MAX_VALUE_BATCH_SIZE = 64
 
 /** Number of floats per position in the tokens tensor (64 squares × 12 piece channels). */
 const TOKENS_PER_POSITION = 64 * 12
@@ -245,6 +248,82 @@ export class NodeMaia implements MaiaAdapter {
         resultTensors.logits_value?.dispose()
       }
     }
+  }
+
+  /**
+   * Predicts ONLY side-to-move win probabilities for multiple positions in a
+   * batched ONNX inference call, skipping policy-head execution and decoding.
+   *
+   * Returns bit-identical values to `predictBatch`.
+   *
+   * @param fens   - Positions in FEN notation
+   * @param config - Configuration (ELO level); defaults to app default Maia level
+   * @returns Side-to-move win probabilities (0-1) in input order
+   */
+  async predictValuesBatch(
+    fens: string[],
+    config?: Partial<MaiaConfig>,
+  ): Promise<number[]> {
+    if (!this.model) {
+      throw new Error('Maia 3 model not initialized. Call init() first.')
+    }
+
+    if (fens.length === 0) return []
+
+    const eloLevel = config?.eloLevel ?? DEFAULT_EW_CONFIG.maiaLevel
+    const values = new Array<number>(fens.length)
+
+    for (let offset = 0; offset < fens.length; offset += MAX_VALUE_BATCH_SIZE) {
+      const end = Math.min(offset + MAX_VALUE_BATCH_SIZE, fens.length)
+      const batchSize = end - offset
+
+      const combinedTokens = new Float32Array(batchSize * TOKENS_PER_POSITION)
+      for (let i = 0; i < batchSize; i++) {
+        combinedTokens.set(
+          preprocessMaia3TokensOnly(fens[offset + i]),
+          i * TOKENS_PER_POSITION,
+        )
+      }
+
+      const eloSelfs = new Float32Array(batchSize).fill(eloLevel)
+      const eloOppos = new Float32Array(batchSize).fill(eloLevel)
+
+      const feeds: Record<string, Tensor> = {
+        tokens: new Tensor('float32', combinedTokens, [batchSize, 64, 12]),
+        elo_self: new Tensor('float32', eloSelfs, [batchSize]),
+        elo_oppo: new Tensor('float32', eloOppos, [batchSize]),
+      }
+
+      let resultTensors: InferenceSession.OnnxValueMapType | undefined
+      try {
+        // Request only logits_value so ONNX Runtime skips executing the policy head.
+        // Note: onnxruntime-node 1.23.x maps single-fetch output under outputNames[0],
+        // so fall back to Object.values(resultTensors)[0] when logits_value is absent.
+        resultTensors = await this.model.run(feeds, ['logits_value'])
+        const valueTensor =
+          resultTensors.logits_value ?? Object.values(resultTensors)[0]
+        const valueLogitsAll = valueTensor.data as Float32Array
+
+        for (let i = 0; i < batchSize; i++) {
+          const valueSlice = valueLogitsAll.subarray(
+            i * VALUE_LOGITS_PER_ITEM,
+            (i + 1) * VALUE_LOGITS_PER_ITEM,
+          )
+          values[offset + i] = processMaia3ValueOutput(fens[offset + i], valueSlice)
+        }
+      } finally {
+        feeds.tokens.dispose()
+        feeds.elo_self.dispose()
+        feeds.elo_oppo.dispose()
+        if (resultTensors) {
+          for (const tensor of Object.values(resultTensors)) {
+            tensor?.dispose()
+          }
+        }
+      }
+    }
+
+    return values
   }
 
   /**

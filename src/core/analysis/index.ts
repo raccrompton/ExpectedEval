@@ -63,6 +63,8 @@ export type {
 } from './winFinder'
 export {
   calculateDisagreementScore,
+  canPositionQualify,
+  clearWinFinderValueCache,
   analyzePositionForDisagreement,
   analyzeGameForDisagreements,
   DEFAULT_WIN_FINDER_CONFIG,

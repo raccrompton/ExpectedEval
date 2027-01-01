@@ -4,13 +4,13 @@
  * Messages FROM main thread:
  *   { type: 'init', modelUrl, modelVersion }
  *   { type: 'download' }
- *   { type: 'inference', id, tokens, eloSelfs, eloOppos, batchSize }
+ *   { type: 'inference', id, tokens, eloSelfs, eloOppos, batchSize, valueOnly? }
  *
  * Messages TO main thread:
  *   { type: 'status', status }
  *   { type: 'progress', progress }
  *   { type: 'error', message, id? }
- *   { type: 'inference-result', id, logitsMove, logitsValue }
+ *   { type: 'inference-result', id, logitsMove?, logitsValue }
  */
 
 importScripts('/ort/ort.wasm.min.js')
@@ -174,7 +174,7 @@ self.onmessage = async (e) => {
           return
         }
 
-        const { id, tokens, eloSelfs, eloOppos, batchSize } = msg
+        const { id, tokens, eloSelfs, eloOppos, batchSize, valueOnly } = msg
 
         const feeds = {
           tokens: new ORT.Tensor('float32', new Float32Array(tokens), [
@@ -190,20 +190,50 @@ self.onmessage = async (e) => {
           ]),
         }
 
-        const result = await session.run(feeds)
+        let result
+        try {
+          // Value-only path requests only logits_value so ONNX skips executing
+          // and allocating the 4352-element policy head, and avoids copying/
+          // transferring batchSize * 4352 * 4 bytes back to the main thread.
+          result = valueOnly
+            ? await session.run(feeds, ['logits_value'])
+            : await session.run(feeds)
 
-        const logitsMove = new Float32Array(result.logits_move.data)
-        const logitsValue = new Float32Array(result.logits_value.data)
+          const valueTensor = result.logits_value ?? Object.values(result)[0]
+          const logitsValue = new Float32Array(valueTensor.data)
 
-        postMessage(
-          {
-            type: 'inference-result',
-            id,
-            logitsMove: logitsMove.buffer,
-            logitsValue: logitsValue.buffer,
-          },
-          [logitsMove.buffer, logitsValue.buffer],
-        )
+          if (valueOnly) {
+            postMessage(
+              {
+                type: 'inference-result',
+                id,
+                logitsValue: logitsValue.buffer,
+              },
+              [logitsValue.buffer],
+            )
+          } else {
+            const logitsMove = new Float32Array(result.logits_move.data)
+
+            postMessage(
+              {
+                type: 'inference-result',
+                id,
+                logitsMove: logitsMove.buffer,
+                logitsValue: logitsValue.buffer,
+              },
+              [logitsMove.buffer, logitsValue.buffer],
+            )
+          }
+        } finally {
+          feeds.tokens?.dispose?.()
+          feeds.elo_self?.dispose?.()
+          feeds.elo_oppo?.dispose?.()
+          if (result) {
+            for (const tensor of Object.values(result)) {
+              tensor?.dispose?.()
+            }
+          }
+        }
         break
       }
     }

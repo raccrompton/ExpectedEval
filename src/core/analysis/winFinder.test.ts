@@ -12,6 +12,8 @@ import { describe, it, expect, beforeEach } from 'vitest'
 import {
   analyzePositionForDisagreement,
   calculateDisagreementScore,
+  canPositionQualify,
+  clearWinFinderValueCache,
   analyzeGameForDisagreements,
 } from './winFinder'
 import type {
@@ -19,7 +21,14 @@ import type {
   PositionDisagreement,
   WinFinderResult,
   WinFinderConfig,
+  PositionInput,
 } from './winFinder'
+import type { StockfishAdapter, MaiaAdapter, StockfishEvaluation } from '../engine/types'
+import { applyMove, uciToSan } from './treeBuilder'
+import { Chess } from 'chessops/chess'
+import { parseFen } from 'chessops/fen'
+import { makeSquare } from 'chessops/util'
+import { SquareSet } from 'chessops/squareSet'
 import { createMockStockfish, createMockMaia } from '../engine/mock'
 import type { MockStockfish, MockMaia } from '../engine/mock'
 
@@ -627,5 +636,679 @@ describe('Win Finder edge cases', () => {
 
     expect(result).toBeDefined()
     expect(result.fen).toBe(AFTER_E4_FEN)
+  })
+})
+
+// ============================================================================
+// Optimization & Exact-Equivalence Tests
+// ============================================================================
+
+/**
+ * Deterministic hash-based value in [0.05, 0.95] from FEN + ELO.
+ */
+function deterministicValue(fen: string, eloLevel: number): number {
+  let h = eloLevel * 31
+  for (let i = 0; i < fen.length; i++) {
+    h = (h * 33 + fen.charCodeAt(i)) >>> 0
+  }
+  return Math.round((0.05 + ((h % 9001) / 10000)) * 10000) / 10000
+}
+
+/**
+ * Deterministic per-move Stockfish winrates for a FEN, varying spread across positions.
+ */
+function makeDeterministicSfEval(fen: string, indexHint: number): StockfishEvaluation {
+  const setup = parseFen(fen)
+  const chess = Chess.fromSetup(setup.unwrap()).unwrap()
+  const ctx = chess.ctx()
+  const backrank = chess.turn === 'white' ? SquareSet.fromRank(7) : SquareSet.fromRank(0)
+  const moveWinrates: Record<string, number> = {}
+  let mIdx = 0
+
+  // Mix tight-spread (qualifying) and wide-spread (disqualified) positions
+  const wideSpread = indexHint % 3 === 1
+
+  for (const [from, dests] of chess.allDests(ctx)) {
+    const isPawn = chess.board.get(from)?.role === 'pawn'
+    for (const to of dests) {
+      const f = makeSquare(from)
+      const t = makeSquare(to)
+      const isPromo = isPawn && backrank.has(to)
+      const ucis = isPromo
+        ? [`${f}${t}q`, `${f}${t}r`, `${f}${t}b`, `${f}${t}n`]
+        : [`${f}${t}`]
+      for (const uci of ucis) {
+        if (wideSpread) {
+          // 1st move 0.90, others drop sharply -> sfSpread >= 0.45 -> max score <= 2.17
+          moveWinrates[uci] = Math.max(0.05, 0.90 - mIdx * 0.15)
+        } else {
+          // Tight spread around 0.52 -> sfSpread ~ 0.02 -> easily qualifies
+          moveWinrates[uci] = Math.max(0.10, 0.52 - (mIdx % 6) * 0.004)
+        }
+        mIdx++
+      }
+    }
+  }
+
+  return {
+    depth: 8,
+    bestMove: Object.keys(moveWinrates)[0] ?? '',
+    cp: 10,
+    winrate: 0.5,
+    isMate: false,
+    moveWinrates,
+  }
+}
+
+/**
+ * Unoptimized reference implementation of analyzeGameForDisagreements using
+ * original applyMove/uciToSan, full predictBatch, no caching, no early-exit,
+ * and sequential execution — used to assert 100% exact equivalence.
+ */
+async function referenceAnalyzeGame(
+  positions: PositionInput[],
+  config: WinFinderConfig,
+  stockfish: StockfishAdapter,
+  maia: MaiaAdapter,
+): Promise<Omit<WinFinderResult, 'calculationTimeMs'>> {
+  const positionsToAnalyze = positions.filter(p => p.ply >= config.skipFirstPly)
+  if (positionsToAnalyze.length === 0) {
+    return { positions: [], analyzedPositions: 0 }
+  }
+
+  const results: PositionDisagreement[] = []
+
+  for (const pos of positionsToAnalyze) {
+    const setup = parseFen(pos.fen)
+    if (setup.isErr) continue
+    const chessRes = Chess.fromSetup(setup.value)
+    if (chessRes.isErr) continue
+    const chess = chessRes.value
+
+    const sfEval = await stockfish.evaluate(pos.fen, { depth: config.sfDepth, multiPv: 64 })
+    const allMoves: { uci: string; san: string }[] = []
+    const ctx = chess.ctx()
+    for (const [from, dests] of chess.allDests(ctx)) {
+      const piece = chess.board.get(from)
+      const isPawn = piece?.role === 'pawn'
+      const backrank = chess.turn === 'white' ? SquareSet.fromRank(7) : SquareSet.fromRank(0)
+      for (const to of dests) {
+        const fromStr = makeSquare(from)
+        const toStr = makeSquare(to)
+        const isPromo = isPawn && backrank.has(to)
+        const movesToProcess = isPromo
+          ? [`${fromStr}${toStr}q`, `${fromStr}${toStr}r`, `${fromStr}${toStr}b`, `${fromStr}${toStr}n`]
+          : [`${fromStr}${toStr}`]
+        for (const uci of movesToProcess) {
+          allMoves.push({ uci, san: uciToSan(pos.fen, uci) || uci })
+        }
+      }
+    }
+
+    const processable: { uci: string; san: string; resultingFen: string; sfWinrate: number }[] = []
+    for (const { uci, san } of allMoves) {
+      const resultingFen = applyMove(pos.fen, uci)
+      if (!resultingFen) continue
+      processable.push({ uci, san, resultingFen, sfWinrate: sfEval.moveWinrates?.[uci] ?? sfEval.winrate })
+    }
+
+    const maiaResults = await maia.predictBatch(
+      processable.map(m => m.resultingFen),
+      { eloLevel: config.maiaLevel },
+    )
+
+    const moveRankings: MoveRanking[] = processable.map((m, idx) => ({
+      move: m.san,
+      uci: m.uci,
+      sfWinrate: m.sfWinrate,
+      sfRank: 0,
+      maiaWinrate: 1 - maiaResults[idx].value,
+      maiaRank: 0,
+    }))
+
+    const rankingMap = new Map(moveRankings.map(r => [r.uci, r]))
+    const sfSorted = [...moveRankings].sort((a, b) => b.sfWinrate - a.sfWinrate)
+    sfSorted.forEach((m, idx) => { rankingMap.get(m.uci)!.sfRank = idx + 1 })
+    const maiaSorted = [...moveRankings].sort((a, b) => b.maiaWinrate - a.maiaWinrate)
+    maiaSorted.forEach((m, idx) => { rankingMap.get(m.uci)!.maiaRank = idx + 1 })
+
+    const sfTopWinrate = sfSorted[0]?.sfWinrate ?? 0
+    const sfNthWinrate = sfSorted[Math.min(config.sfTopN - 1, sfSorted.length - 1)]?.sfWinrate ?? 0
+    const sfSpread = sfTopWinrate - sfNthWinrate
+    const maiaTopWinrate = maiaSorted[0]?.maiaWinrate ?? 0
+    const maiaSecondWinrate = maiaSorted[1]?.maiaWinrate ?? maiaTopWinrate
+    const maiaAdvantage = maiaTopWinrate - maiaSecondWinrate
+    const disagreementScore = calculateDisagreementScore(sfSpread, maiaAdvantage)
+
+    let item: PositionDisagreement
+    if (moveRankings.length === 0) {
+      item = {
+        fen: pos.fen,
+        ply: pos.ply,
+        disagreementScore: 0,
+        sfTopMove: { move: '-', uci: '-', sfWinrate: 0, sfRank: 0, maiaWinrate: 0, maiaRank: 0 },
+        maiaTopMove: { move: '-', uci: '-', sfWinrate: 0, sfRank: 0, maiaWinrate: 0, maiaRank: 0 },
+        allMoves: [],
+        description: 'Position has no legal moves',
+      }
+    } else {
+      const sfTopMove = moveRankings.find(m => m.sfRank === 1)!
+      const maiaTopMove = moveRankings.find(m => m.maiaRank === 1)!
+      const sfSpreadPct = (sfSpread * 100).toFixed(1)
+      const maiaAdvPct = (maiaAdvantage * 100).toFixed(1)
+      let description: string
+      if (sfTopMove.uci === maiaTopMove.uci) {
+        description = `Both engines agree: ${sfTopMove.move} is best`
+      } else if (disagreementScore > 5) {
+        description = `Strong hidden edge: ${maiaTopMove.move} gives humans ${maiaAdvPct}% advantage, but SF sees only ${sfSpreadPct}% spread (score: ${disagreementScore.toFixed(1)})`
+      } else if (disagreementScore > 3) {
+        description = `Hidden edge: ${maiaTopMove.move} preferred by humans (${maiaAdvPct}% advantage), SF indifferent (${sfSpreadPct}% spread)`
+      } else {
+        description = `Slight disagreement: Maia prefers ${maiaTopMove.move}, SF prefers ${sfTopMove.move}`
+      }
+      item = {
+        fen: pos.fen,
+        ply: pos.ply,
+        disagreementScore,
+        sfTopMove,
+        maiaTopMove,
+        allMoves: moveRankings,
+        description,
+      }
+    }
+
+    if (pos.playedMove) item.playedMove = pos.playedMove
+    if (pos.path) item.path = pos.path
+    results.push(item)
+  }
+
+  const filtered = results.filter(r => r.disagreementScore >= config.minDisagreement)
+  filtered.sort((a, b) => b.disagreementScore - a.disagreementScore)
+  return {
+    positions: filtered.slice(0, config.maxResults),
+    analyzedPositions: positionsToAnalyze.length,
+  }
+}
+
+describe('canPositionQualify (SF-spread early-exit)', () => {
+  it('skips when SF spread provably precludes reaching minDisagreement', () => {
+    // sfSpread = 0.35 -> max possible score = 1 / 0.36 = 2.778 < 3
+    expect(canPositionQualify(20, 0.35, 3)).toBe(false)
+    // Single legal move or zero legal moves -> maiaAdvantage = 0 -> score = 0 < 3
+    expect(canPositionQualify(1, 0, 3)).toBe(false)
+    expect(canPositionQualify(0, 0, 3)).toBe(false)
+  })
+
+  it('never skips borderline qualifying positions', () => {
+    // Exact boundary where 1 / (sfSpread + 0.01) === 3 => sfSpread = 1/3 - 0.01
+    const exactBoundarySpread = 1 / 3 - 0.01
+    expect(canPositionQualify(2, exactBoundarySpread, 3)).toBe(true)
+    // Slightly tighter spread
+    expect(canPositionQualify(2, exactBoundarySpread - 0.001, 3)).toBe(true)
+  })
+
+  it('respects minDisagreement <= 0 (never skips)', () => {
+    expect(canPositionQualify(0, 0.99, 0)).toBe(true)
+    expect(canPositionQualify(1, 0.99, 0)).toBe(true)
+    expect(canPositionQualify(20, 0.99, -1)).toBe(true)
+  })
+})
+
+describe('Win Finder optimizations', () => {
+  // Black king on h8, white K on g6, Ra1: only Kg8 is legal!
+  const SINGLE_MOVE_FEN = '7k/8/6K1/8/8/8/8/R7 b - - 0 1'
+  const PROMOTION_FEN = '4k3/P7/8/8/8/8/8/4K3 w - - 0 1'
+  const CASTLING_FEN = 'r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1'
+  const CHECKMATE_FEN = 'rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3'
+
+  it('skips Maia on provably disqualified positions and 1-legal-move positions, but runs on borderline & minDisagreement <= 0', async () => {
+
+    let maiaCalls = 0
+    const maia: MaiaAdapter = {
+      isReady: () => true,
+      init: async () => {},
+      predict: async (fen, cfg) => ({ policy: {}, value: 0.5, eloLevel: cfg?.eloLevel ?? 1500 }),
+      predictBatch: async (fens, cfg) => fens.map(() => ({ policy: {}, value: 0.5, eloLevel: cfg?.eloLevel ?? 1500 })),
+      predictValuesBatch: async (fens) => {
+        maiaCalls++
+        // Give the first resulting FEN value 0.0 (player winrate 1.0) and others 1.0 (player winrate 0.0)
+        // so maiaAdvantage = 1.0 (exact theoretical maximum).
+        return fens.map((_, idx) => (idx === 0 ? 0.0 : 1.0))
+      },
+      destroy: () => {},
+    }
+
+    // 1) Disqualified by wide SF spread (0.40 -> max score 1/0.41 = 2.439 < 3)
+    const wideSpreadSf: StockfishAdapter = {
+      isReady: () => true,
+      init: async () => {},
+      evaluate: async () => ({
+        depth: 8,
+        bestMove: 'e2e4',
+        cp: 100,
+        winrate: 0.20,
+        isMate: false,
+        moveWinrates: { e2e4: 0.80, d2d4: 0.70, g1f3: 0.60, c2c4: 0.50, b1c3: 0.40 },
+      }),
+      stop: () => {},
+      destroy: () => {},
+    }
+
+    const resSkipped = await analyzeGameForDisagreements(
+      [
+        { fen: STARTING_FEN, ply: 20 },
+        { fen: SINGLE_MOVE_FEN, ply: 21 },
+      ],
+      { ...DEFAULT_CONFIG, minDisagreement: 3, skipFirstPly: 0 },
+      wideSpreadSf,
+      maia,
+    )
+    expect(maiaCalls).toBe(0)
+    expect(resSkipped.positions).toHaveLength(0)
+    expect(resSkipped.analyzedPositions).toBe(2)
+
+    // 2) Borderline qualifying position: sfSpread = 1/3 - 0.01 -> max score = 3.0 >= 3
+    const exactBoundarySpread = 1 / 3 - 0.01
+    const borderlineSf: StockfishAdapter = {
+      isReady: () => true,
+      init: async () => {},
+      evaluate: async () => ({
+        depth: 8,
+        bestMove: 'e2e4',
+        cp: 0,
+        winrate: 0.5 - exactBoundarySpread,
+        isMate: false,
+        moveWinrates: {
+          e2e4: 0.5,
+          d2d4: 0.5,
+          g1f3: 0.5,
+          c2c4: 0.5,
+          b1c3: 0.5 - exactBoundarySpread,
+        },
+      }),
+      stop: () => {},
+      destroy: () => {},
+    }
+
+    const resBorderline = await analyzeGameForDisagreements(
+      [{ fen: STARTING_FEN, ply: 20 }],
+      { ...DEFAULT_CONFIG, minDisagreement: 3, skipFirstPly: 0 },
+      borderlineSf,
+      maia,
+    )
+    expect(maiaCalls).toBe(1)
+    expect(resBorderline.positions).toHaveLength(1)
+    expect(resBorderline.positions[0].disagreementScore).toBeCloseTo(3.0, 5)
+
+    // 3) minDisagreement <= 0 must NOT skip even with wide SF spread or 1 legal move
+    clearWinFinderValueCache(maia)
+    maiaCalls = 0
+    const resZeroMin = await analyzeGameForDisagreements(
+      [
+        { fen: STARTING_FEN, ply: 20 },
+        { fen: SINGLE_MOVE_FEN, ply: 21 },
+      ],
+      { ...DEFAULT_CONFIG, minDisagreement: 0, skipFirstPly: 0 },
+      wideSpreadSf,
+      maia,
+    )
+    expect(maiaCalls).toBe(2)
+    expect(resZeroMin.positions).toHaveLength(2)
+  })
+
+  it('produces 100% exact equivalence against unoptimized reference across a full game + edge positions', async () => {
+    const { loadGame } = await import('../chess/game')
+    const { extractPositionsFromGame } = await import('../chess/navigation')
+
+    const gamePgn = `1. e4 d6 2. d4 Nf6 3. Nc3 g6 4. Be3 Bg7 5. Qd2 c6 6. f3 b5
+7. Nge2 Nbd7 8. Bh6 Bxh6 9. Qxh6 Bb7 10. a3 e5 11. O-O-O Qe7
+12. Kb1 a6 13. Nc1 O-O-O 14. Nb3 exd4 15. Rxd4 c5 16. Rd1 Nb6
+17. g3 Kb8 18. Na5 Ba8 19. Bh3 d5 20. Qf4+ Ka7`
+    const game = loadGame(gamePgn)!
+    const gamePositions = extractPositionsFromGame(game)
+
+    // Add tricky edge positions (castling, promotion, single legal move, checkmate, duplicate FEN)
+    const positions: PositionInput[] = [
+      ...gamePositions,
+      { fen: CASTLING_FEN, ply: 50, playedMove: 'O-O', path: [0, 50] },
+      { fen: PROMOTION_FEN, ply: 51, playedMove: 'a8=Q', path: [0, 51] },
+      { fen: SINGLE_MOVE_FEN, ply: 52, playedMove: 'Kg8', path: [0, 52] },
+      { fen: CHECKMATE_FEN, ply: 53, path: [0, 53] },
+      { fen: CASTLING_FEN, ply: 54, playedMove: 'O-O-O', path: [0, 54] },
+    ]
+
+    const fenToEvalIndex = new Map<string, number>()
+    positions.forEach((p, idx) => {
+      if (!fenToEvalIndex.has(p.fen)) fenToEvalIndex.set(p.fen, idx)
+    })
+
+    const sf: StockfishAdapter = {
+      isReady: () => true,
+      init: async () => {},
+      evaluate: async (fen) => makeDeterministicSfEval(fen, fenToEvalIndex.get(fen) ?? 0),
+      stop: () => {},
+      destroy: () => {},
+    }
+
+    let predictBatchCalls = 0
+    let predictValuesBatchCalls = 0
+
+    const maiaWithValuePath: MaiaAdapter = {
+      isReady: () => true,
+      init: async () => {},
+      predict: async (fen, cfg) => ({
+        policy: {},
+        value: deterministicValue(fen, cfg?.eloLevel ?? 1500),
+        eloLevel: cfg?.eloLevel ?? 1500,
+      }),
+      predictBatch: async (fens, cfg) => {
+        predictBatchCalls++
+        const elo = cfg?.eloLevel ?? 1500
+        return fens.map(fen => ({ policy: {}, value: deterministicValue(fen, elo), eloLevel: elo }))
+      },
+      predictValuesBatch: async (fens, cfg) => {
+        predictValuesBatchCalls++
+        const elo = cfg?.eloLevel ?? 1500
+        return fens.map(fen => deterministicValue(fen, elo))
+      },
+      destroy: () => {},
+    }
+
+    const maiaFallbackOnly: MaiaAdapter = {
+      isReady: () => true,
+      init: async () => {},
+      predict: maiaWithValuePath.predict,
+      predictBatch: async (fens, cfg) => {
+        const elo = cfg?.eloLevel ?? 1500
+        return fens.map(fen => ({ policy: {}, value: deterministicValue(fen, elo), eloLevel: elo }))
+      },
+      destroy: () => {},
+    }
+
+    const configs: WinFinderConfig[] = [
+      { sfTopN: 5, sfDepth: 8, maiaLevel: 1500, minDisagreement: 3, maxResults: 10, skipFirstPly: 10 },
+      { sfTopN: 5, sfDepth: 8, maiaLevel: 1500, minDisagreement: 0, maxResults: 5, skipFirstPly: 0 },
+      { sfTopN: 3, sfDepth: 8, maiaLevel: 1900, minDisagreement: 2, maxResults: 20, skipFirstPly: 15 },
+    ]
+
+    for (const cfg of configs) {
+      predictBatchCalls = 0
+      predictValuesBatchCalls = 0
+
+      const expected = await referenceAnalyzeGame(positions, cfg, sf, maiaFallbackOnly)
+      const actualValuePath = await analyzeGameForDisagreements(positions, cfg, sf, maiaWithValuePath)
+      const actualFallback = await analyzeGameForDisagreements(positions, cfg, sf, maiaFallbackOnly)
+
+      // Exact equivalence on all fields for both value-only and fallback paths
+      expect(actualValuePath.analyzedPositions).toBe(expected.analyzedPositions)
+      expect(actualValuePath.positions).toEqual(expected.positions)
+      expect(actualFallback.analyzedPositions).toBe(expected.analyzedPositions)
+      expect(actualFallback.positions).toEqual(expected.positions)
+
+      // When predictValuesBatch exists, Win Finder must use it instead of predictBatch
+      expect(predictBatchCalls).toBe(0)
+      expect(predictValuesBatchCalls).toBeGreaterThan(0)
+    }
+  })
+
+  it('deduplicates FENs, caches scalar values across re-runs, and keys cache by ELO level', async () => {
+    const sf: StockfishAdapter = {
+      isReady: () => true,
+      init: async () => {},
+      evaluate: async () => ({
+        depth: 8,
+        bestMove: 'e2e4',
+        cp: 10,
+        winrate: 0.5,
+        isMate: false,
+      }),
+      stop: () => {},
+      destroy: () => {},
+    }
+
+    const calls: Array<{ elo: number; count: number }> = []
+    const maia: MaiaAdapter = {
+      isReady: () => true,
+      init: async () => {},
+      predict: async (fen, cfg) => ({
+        policy: {},
+        value: deterministicValue(fen, cfg?.eloLevel ?? 1500),
+        eloLevel: cfg?.eloLevel ?? 1500,
+      }),
+      predictBatch: async (fens, cfg) => {
+        const elo = cfg?.eloLevel ?? 1500
+        return fens.map(fen => ({ policy: {}, value: deterministicValue(fen, elo), eloLevel: elo }))
+      },
+      predictValuesBatch: async (fens, cfg) => {
+        const elo = cfg?.eloLevel ?? 1500
+        calls.push({ elo, count: fens.length })
+        return fens.map(fen => deterministicValue(fen, elo))
+      },
+      destroy: () => {},
+    }
+
+    const positions: PositionInput[] = [
+      { fen: STARTING_FEN, ply: 20 },
+      { fen: STARTING_FEN, ply: 22 }, // Same position -> 100% cache hit on 2nd occurrence
+    ]
+
+    // First run at 1500: only 1 Maia call (for ply 20); ply 22 hits cache!
+    const run1 = await analyzeGameForDisagreements(
+      positions,
+      { ...DEFAULT_CONFIG, maiaLevel: 1500, minDisagreement: 0, skipFirstPly: 0 },
+      sf,
+      maia,
+    )
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toEqual({ elo: 1500, count: 20 })
+
+    // Re-run at 1500: 0 additional Maia calls, identical results!
+    const run2 = await analyzeGameForDisagreements(
+      positions,
+      { ...DEFAULT_CONFIG, maiaLevel: 1500, minDisagreement: 0, skipFirstPly: 0 },
+      sf,
+      maia,
+    )
+    expect(calls).toHaveLength(1)
+    expect(run2.positions).toEqual(run1.positions)
+
+    // Run at 1900: distinct ELO key -> misses cache and queries Maia at 1900
+    const run1900 = await analyzeGameForDisagreements(
+      positions,
+      { ...DEFAULT_CONFIG, maiaLevel: 1900, minDisagreement: 0, skipFirstPly: 0 },
+      sf,
+      maia,
+    )
+    expect(calls).toHaveLength(2)
+    expect(calls[1]).toEqual({ elo: 1900, count: 20 })
+    // Different ELO yields different Maia values
+    expect(run1900.positions[0].allMoves[0].maiaWinrate).not.toBe(
+      run1.positions[0].allMoves[0].maiaWinrate,
+    )
+
+    // Back to 1500: still cached (0 new calls)
+    await analyzeGameForDisagreements(
+      positions,
+      { ...DEFAULT_CONFIG, maiaLevel: 1500, minDisagreement: 0, skipFirstPly: 0 },
+      sf,
+      maia,
+    )
+    expect(calls).toHaveLength(2)
+
+    // Explicit clear forces fresh computation
+    clearWinFinderValueCache(maia)
+    await analyzeGameForDisagreements(
+      [positions[0]],
+      { ...DEFAULT_CONFIG, maiaLevel: 1500, minDisagreement: 0, skipFirstPly: 0 },
+      sf,
+      maia,
+    )
+    expect(calls).toHaveLength(3)
+  })
+
+  it('pipelines SF(N+1) with Maia(N) with zero concurrent SF calls, clean cancel, and safe retries', async () => {
+    const delayMs = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+
+    let inFlightSf = 0
+    let maxConcurrentSf = 0
+    let inFlightMaia = 0
+    let overlapObserved = false
+    let sfCallCount = 0
+
+    const sf: StockfishAdapter = {
+      isReady: () => true,
+      init: async () => {},
+      evaluate: async () => {
+        sfCallCount++
+        inFlightSf++
+        maxConcurrentSf = Math.max(maxConcurrentSf, inFlightSf)
+        if (inFlightMaia > 0) {
+          overlapObserved = true
+        }
+        await delayMs(15)
+        inFlightSf--
+        return {
+          depth: 8,
+          bestMove: 'e2e4',
+          cp: 10,
+          winrate: 0.5,
+          isMate: false,
+        }
+      },
+      stop: () => {},
+      destroy: () => {},
+    }
+
+    const maia: MaiaAdapter = {
+      isReady: () => true,
+      init: async () => {},
+      predict: async (fen, cfg) => ({ policy: {}, value: 0.5, eloLevel: cfg?.eloLevel ?? 1500 }),
+      predictBatch: async (fens, cfg) => fens.map(() => ({ policy: {}, value: 0.5, eloLevel: cfg?.eloLevel ?? 1500 })),
+      predictValuesBatch: async (fens, cfg) => {
+        inFlightMaia++
+        await delayMs(20)
+        inFlightMaia--
+        return fens.map(f => deterministicValue(f, cfg?.eloLevel ?? 1500))
+      },
+      destroy: () => {},
+    }
+
+    const positions: PositionInput[] = [
+      { fen: STARTING_FEN, ply: 20 },
+      { fen: AFTER_E4_FEN, ply: 21 },
+      { fen: CASTLING_FEN, ply: 22 },
+      { fen: PROMOTION_FEN, ply: 23 },
+    ]
+
+    const result = await analyzeGameForDisagreements(
+      positions,
+      { ...DEFAULT_CONFIG, minDisagreement: 0, skipFirstPly: 0 },
+      sf,
+      maia,
+    )
+
+    expect(result.analyzedPositions).toBe(4)
+    expect(result.positions).toHaveLength(4)
+    expect(sfCallCount).toBe(4)
+    // Strictly no concurrent Stockfish calls
+    expect(maxConcurrentSf).toBe(1)
+    // Pipelining actually overlapped SF(N+1) while Maia(N) was running
+    expect(overlapObserved).toBe(true)
+
+    // Test retry on transient SF "cancelled" error + retry on transient Maia "cancelled" error
+    // while strictly maintaining maxConcurrentSf === 1
+    clearWinFinderValueCache(maia)
+    inFlightSf = 0
+    maxConcurrentSf = 0
+    let sfAttempts = 0
+    let maiaAttempts = 0
+
+    const flakySf: StockfishAdapter = {
+      isReady: () => true,
+      init: async () => {},
+      evaluate: async () => {
+        sfAttempts++
+        inFlightSf++
+        maxConcurrentSf = Math.max(maxConcurrentSf, inFlightSf)
+        await delayMs(5)
+        inFlightSf--
+        if (sfAttempts === 2) {
+          throw new Error('Evaluation cancelled by new request')
+        }
+        return { depth: 8, bestMove: 'e2e4', cp: 10, winrate: 0.5, isMate: false }
+      },
+      stop: () => {},
+      destroy: () => {},
+    }
+
+    const flakyMaia: MaiaAdapter = {
+      isReady: () => true,
+      init: async () => {},
+      predict: async (fen, cfg) => ({ policy: {}, value: 0.5, eloLevel: cfg?.eloLevel ?? 1500 }),
+      predictBatch: async (fens, cfg) => fens.map(() => ({ policy: {}, value: 0.5, eloLevel: cfg?.eloLevel ?? 1500 })),
+      predictValuesBatch: async (fens, cfg) => {
+        maiaAttempts++
+        await delayMs(10)
+        if (maiaAttempts === 1) {
+          throw new Error('Maia request cancelled')
+        }
+        return fens.map(f => deterministicValue(f, cfg?.eloLevel ?? 1500))
+      },
+      destroy: () => {},
+    }
+
+    const retryResult = await analyzeGameForDisagreements(
+      positions.slice(0, 3),
+      { ...DEFAULT_CONFIG, minDisagreement: 0, skipFirstPly: 0 },
+      flakySf,
+      flakyMaia,
+    )
+    expect(retryResult.positions).toHaveLength(3)
+    expect(maxConcurrentSf).toBe(1)
+
+    // Test async cancellation while SF(N+1) prefetch and Maia(N) are both in flight
+    let cancelled = false
+    let maiaCallsAfterCancel = 0
+    const slowSf: StockfishAdapter = {
+      isReady: () => true,
+      init: async () => {},
+      evaluate: async () => {
+        inFlightSf++
+        maxConcurrentSf = Math.max(maxConcurrentSf, inFlightSf)
+        await delayMs(25)
+        inFlightSf--
+        return { depth: 8, bestMove: 'e2e4', cp: 10, winrate: 0.5, isMate: false }
+      },
+      stop: () => {},
+      destroy: () => {},
+    }
+    const cancelMaia: MaiaAdapter = {
+      isReady: () => true,
+      init: async () => {},
+      predict: async (fen, cfg) => ({ policy: {}, value: 0.5, eloLevel: cfg?.eloLevel ?? 1500 }),
+      predictBatch: async (fens, cfg) => fens.map(() => ({ policy: {}, value: 0.5, eloLevel: cfg?.eloLevel ?? 1500 })),
+      predictValuesBatch: async (fens) => {
+        maiaCallsAfterCancel++
+        await delayMs(10)
+        // Flip cancellation asynchronously mid-Maia while SF(1) prefetch is running
+        cancelled = true
+        return fens.map(() => 0.5)
+      },
+      destroy: () => {},
+    }
+
+    maxConcurrentSf = 0
+    await analyzeGameForDisagreements(
+      positions,
+      { ...DEFAULT_CONFIG, minDisagreement: 0, skipFirstPly: 0 },
+      slowSf,
+      cancelMaia,
+      undefined,
+      () => cancelled,
+    )
+    // Wait briefly so any prefetched SF finishes cleanly without unhandled rejection
+    await delayMs(40)
+    expect(maiaCallsAfterCancel).toBe(1)
+    expect(maxConcurrentSf).toBe(1)
   })
 })
