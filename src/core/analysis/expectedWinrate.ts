@@ -59,6 +59,7 @@ import {
   batchEvaluateWithStockfish,
   populateSFEvaluations,
   yieldToUI,
+  getTerminalEvaluation,
 } from './treeBuilder'
 import { getCachedPrediction, cachePrediction } from './predictionCache'
 
@@ -547,10 +548,13 @@ async function selectCandidatesByMaiaProbability(
       cachePrediction(afterMoveFen, maiaEval, config.maiaLevel)
     }
 
+    // Terminal positions (checkmate/stalemate) use the exact game result
+    const afterValue = getTerminalEvaluation(afterMoveFen)?.winrate ?? maiaEval.value
+
     candidates.push({
       move: move.uci,
       san: move.san,
-      maiaWinrate: 1 - maiaEval.value,  // Invert for side that made the move
+      maiaWinrate: 1 - afterValue,  // Invert for side that made the move
       probability,
     })
 
@@ -804,10 +808,11 @@ async function filterCandidateMoves(
     const afterMoveFen = applyMove(fen, move.uci)
     if (!afterMoveFen) continue
 
-    // Get Stockfish evaluation
-    const sfEval = await stockfish.evaluate(afterMoveFen, {
-      depth: config.stockfishDepth,
-    })
+    // Get Stockfish evaluation (exact result for checkmate/stalemate)
+    const sfEval = getTerminalEvaluation(afterMoveFen) ??
+      await stockfish.evaluate(afterMoveFen, {
+        depth: config.stockfishDepth,
+      })
 
     // Get Maia evaluation (value head) for the resulting position
     const maiaEval = await maia.predict(afterMoveFen, {
@@ -826,7 +831,7 @@ async function filterCandidateMoves(
       san: move.san,
       sfWinrate: 1 - sfEval.winrate,    // Invert for side that made the move
       sfCp: rootTurn === 'b' ? -sfEval.cp : sfEval.cp,
-      maiaWinrate: 1 - maiaEval.value,   // Invert for side that made the move
+      maiaWinrate: 1 - (getTerminalEvaluation(afterMoveFen)?.winrate ?? maiaEval.value),   // Invert for side that made the move
       probability,
     })
   }
