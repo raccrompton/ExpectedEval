@@ -17,9 +17,9 @@
  * dependency) instead of chess.ts.
  */
 
-import { Chess } from 'chessops/chess'
+import { castlingSide, Chess } from 'chessops/chess'
 import { parseFen } from 'chessops/fen'
-import { makeSquare } from 'chessops/util'
+import { kingCastlesTo, makeSquare } from 'chessops/util'
 import { SquareSet } from 'chessops/squareSet'
 
 import allPossibleMovesMaia3Dict from './all_moves_maia3.json'
@@ -135,7 +135,9 @@ function getLegalMovesUci(fen: string): string[] {
 
     for (const to of dests) {
       const fromStr = makeSquare(from)
-      const toStr = makeSquare(to)
+      // chessops targets the rook when castling. Maia uses the king's final square.
+      const side = piece?.role === 'king' ? castlingSide(pos, { from, to }) : undefined
+      const toStr = makeSquare(side ? kingCastlesTo(pos.turn, side) : to)
 
       // Promotions: pawn reaching the far rank
       const isPromotion = isPawn && backrank.has(to)
