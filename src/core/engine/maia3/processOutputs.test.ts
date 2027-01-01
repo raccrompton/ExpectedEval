@@ -19,12 +19,16 @@ describe('processMaia3Outputs', () => {
     expect(value).toBeLessThan(0.5)
   })
 
-  it('black-to-move: Win-favouring LDW (white wins) flips to < 0.5 for black', () => {
-    const blackFen = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1'
-    const { value } = processMaia3Outputs(blackFen, uniformMoveLogits(), [0, 0, 5], legalOf(blackFen))
-    // The model sees a mirrored white board, so LDW "Win" means white wins.
-    // After the black flip, the side-to-move (black) value is low (~0.01).
-    expect(value).toBeLessThan(0.5)
+  it.each(['w', 'b'])('scores LDW for the mover with %s to move', (turn) => {
+    const fen = START.replace(' w ', ` ${turn} `)
+    const decode = (weights: number[]) =>
+      processMaia3Outputs(fen, uniformMoveLogits(), weights.map(Math.log), legalOf(fen))
+
+    // Softmax recovers the relative weights. Draws count for half a point.
+    const { value, policy } = decode([1, 2, 7])
+    expect(value).toBe(0.8)
+    expect(decode([7, 2, 1]).value).toBe(0.2)
+    expect(policy).toHaveProperty(turn === 'w' ? 'e2e4' : 'e7e5')
   })
 
   it('policy is a probability distribution over the 20 legal moves', () => {
