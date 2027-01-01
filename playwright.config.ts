@@ -42,6 +42,13 @@ export default defineConfig({
   workers: process.env.CI ? 1 : undefined,
 
   /**
+   * Folder for test artifacts (screenshots, traces). Playwright wipes this
+   * folder at the start of every run, so it must NOT be test-results/ itself,
+   * which also holds Vitest's unit-tests.json.
+   */
+  outputDir: 'test-results/e2e-artifacts',
+
+  /**
    * Reporter configuration.
    * - 'html' generates a nice visual report in playwright-report/
    * - 'list' shows test results in the terminal as they run
