@@ -176,31 +176,36 @@ self.onmessage = async (e) => {
 
         const { id, tokens, eloSelfs, eloOppos, batchSize, valueOnly } = msg
 
-        const feeds = {
-          tokens: new ORT.Tensor('float32', new Float32Array(tokens), [
+        const feeds = {}
+        let result
+        try {
+          feeds.tokens = new ORT.Tensor('float32', new Float32Array(tokens), [
             batchSize,
             64,
             12,
-          ]),
-          elo_self: new ORT.Tensor('float32', new Float32Array(eloSelfs), [
+          ])
+          feeds.elo_self = new ORT.Tensor('float32', new Float32Array(eloSelfs), [
             batchSize,
-          ]),
-          elo_oppo: new ORT.Tensor('float32', new Float32Array(eloOppos), [
+          ])
+          feeds.elo_oppo = new ORT.Tensor('float32', new Float32Array(eloOppos), [
             batchSize,
-          ]),
-        }
+          ])
 
-        const result = valueOnly
-          ? await session.run(feeds, ['logits_value'])
-          : await session.run(feeds)
-        const logitsValue = new Float32Array(result.logits_value.data).buffer
-        const response = { type: 'inference-result', id, logitsValue }
-        const transfers = [logitsValue]
-        if (!valueOnly) {
-          response.logitsMove = new Float32Array(result.logits_move.data).buffer
-          transfers.push(response.logitsMove)
+          result = valueOnly
+            ? await session.run(feeds, ['logits_value'])
+            : await session.run(feeds)
+          const logitsValue = new Float32Array(result.logits_value.data).buffer
+          const response = { type: 'inference-result', id, logitsValue }
+          const transfers = [logitsValue]
+          if (!valueOnly) {
+            response.logitsMove = new Float32Array(result.logits_move.data).buffer
+            transfers.push(response.logitsMove)
+          }
+          postMessage(response, transfers)
+        } finally {
+          for (const tensor of Object.values(feeds)) tensor.dispose()
+          for (const tensor of Object.values(result ?? {})) tensor.dispose()
         }
-        postMessage(response, transfers)
         break
       }
     }

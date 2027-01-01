@@ -343,9 +343,12 @@ function generateDescription(
   return `Slight disagreement: Maia prefers ${maiaTopMove.move}, SF prefers ${sfTopMove.move}`
 }
 
+// Allow for rounding so pruning keeps positions at the inclusive cutoff.
+const MAIA_ADVANTAGE_TOLERANCE = 0.000001
+
 function canQualify({ fens, sfSpread }: PreparedPosition, minimum: number): boolean {
-  // Maia advantage is at most one. Leave a margin at the inclusive cutoff.
-  return minimum <= 0 || (fens.length > 1 && calculateDisagreementScore(sfSpread, 1.000001) >= minimum)
+  // Maia advantage is at most one.
+  return minimum <= 0 || (fens.length > 1 && calculateDisagreementScore(sfSpread, 1 + MAIA_ADVANTAGE_TOLERANCE) >= minimum)
 }
 
 /**
@@ -369,7 +372,7 @@ async function qualifyingValues(
     // If first stays ahead its lead can only shrink. If an unseen move
     // wins, it scores at most 1 and the runner-up scores at least first.
     const maxLead = Math.max(first - second, 1 - first)
-    if (calculateDisagreementScore(sfSpread, maxLead + 0.000001) < config.minDisagreement) return
+    if (calculateDisagreementScore(sfSpread, maxLead + MAIA_ADVANTAGE_TOLERANCE) < config.minDisagreement) return
   }
   // The cache restores the two probes to their original move indices.
   return predict(fens)
