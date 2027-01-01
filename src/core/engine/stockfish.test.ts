@@ -5,7 +5,7 @@
  * The actual WASM engine is not tested here (requires browser environment).
  */
 
-import { describe, it, expect, afterEach } from 'vitest'
+import { describe, it, expect, afterEach, vi } from 'vitest'
 import {
   computeMateInfo,
   convertToWhitePerspective,
@@ -312,5 +312,46 @@ describe('RealStockfish race-condition handling', () => {
     expect(MOVES).toContain(result.bestMove)
     expect(result.moveEvaluations).toBeDefined()
     expect(Object.keys(result.moveEvaluations!).sort()).toEqual([...MOVES].sort())
+  })
+})
+
+describe('RealStockfish castling', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it.each(['last', 'first'])('resolves without scoring castling ranked %s', async rank => {
+    vi.useFakeTimers()
+    const sf = new RealStockfish()
+    const fen = '4k3/8/8/8/8/8/8/4K2R w K - 0 1'
+    const ordinary = [
+      'e1d1', 'e1d2', 'e1e2', 'e1f1', 'e1f2', 'h1f1', 'h1g1',
+      'h1h2', 'h1h3', 'h1h4', 'h1h5', 'h1h6', 'h1h7', 'h1h8',
+    ]
+    const moves = rank === 'last' ? [...ordinary, 'e1g1'] : ['e1g1', ...ordinary]
+    const engine = sf as unknown as { onMessage(_msg: string): void }
+    Object.assign(sf, { ready: true, stockfish: { uci: vi.fn() } })
+
+    const resolved = vi.fn()
+    const evaluation = sf.evaluate(fen, { depth: 2 })
+    void evaluation.then(resolved)
+    for (const depth of [1, 2]) {
+      moves.forEach((move, i) => {
+        const wdl = move !== 'e1g1' ? '500 400 100' : rank === 'first' ? '900 100 0' : '0 100 900'
+        engine.onMessage(
+          `info depth ${depth} seldepth 3 multipv ${i + 1} score cp ${50 - i} wdl ${wdl} nodes 100 pv ${move}`,
+        )
+      })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(resolved).toHaveBeenCalledTimes(depth === 2 ? 1 : 0)
+    }
+
+    const result = await evaluation
+    expect(result.depth).toBe(2)
+    expect(result.bestMove).toBe(ordinary[0])
+    expect(result.winrate).toBe(0.7)
+    expect(result.moveWinrates).toEqual(Object.fromEntries(ordinary.map(move => [move, 0.7])))
+    expect(Object.keys(result.moveEvaluations!)).toEqual(ordinary)
+    expect(vi.getTimerCount()).toBe(0)
   })
 })
