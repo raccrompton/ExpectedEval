@@ -34,9 +34,9 @@
 import type StockfishWeb from 'lila-stockfish-web'
 import type { StockfishAdapter, StockfishConfig, StockfishEvaluation } from './types'
 import { recommendedHashMB, recommendedThreads } from './deviceProfile'
-import { Chess } from 'chessops/chess'
+import { castlingSide, Chess } from 'chessops/chess'
 import { parseFen } from 'chessops/fen'
-import { makeSquare } from 'chessops/util'
+import { kingCastlesTo, makeSquare } from 'chessops/util'
 import { SquareSet } from 'chessops/squareSet'
 // Types used for documentation/clarity but not directly in this file
 
@@ -332,6 +332,7 @@ export class RealStockfish implements StockfishAdapter {
   private currentFen = ''
   private legalMoveCount = 0
   private legalMoves: string[] = []
+  private standardCastles = new Set<string>()
   private targetDepth = 18  // Target search depth
 
   // Promise resolution for evaluation results
@@ -452,6 +453,7 @@ export class RealStockfish implements StockfishAdapter {
     // Get all legal moves in UCI format
     const pos = chess.value
     this.legalMoves = []
+    this.standardCastles.clear()
 
     // Iterate over all legal moves using allDests()
     // allDests() returns Map<Square, SquareSet> where:
@@ -475,6 +477,11 @@ export class RealStockfish implements StockfishAdapter {
         // Build UCI string
         const fromStr = makeSquare(from)
         const toStr = makeSquare(to)
+
+        if (piece?.role === 'king') {
+          const side = castlingSide(pos, { from, to })
+          if (side) this.standardCastles.add(fromStr + makeSquare(kingCastlesTo(pos.turn, side)))
+        }
 
         // Check if this move would be a promotion
         const backrank = pos.turn === 'white'
@@ -639,8 +646,13 @@ export class RealStockfish implements StockfishAdapter {
     const pv = matches[9]
     const move = pv.split(' ')[0]  // First move of the principal variation
 
-    // Skip if not a legal move (shouldn't happen, but be safe)
-    if (!this.legalMoves.includes(move)) return
+    if (!this.legalMoves.includes(move)) {
+      // Stockfish moves the king to c/g while chessops targets the rook.
+      // Count a legal castle for completion only. Scoring it would change
+      // the best winrate and Win Finder's fallback for the rook-square key.
+      if (this.standardCastles.has(move)) this.maybeResolveEvaluation(depth, multipv)
+      return
+    }
 
     // Handle mate scores
     // Convert mate-in-N to a large centipawn value
@@ -699,12 +711,17 @@ export class RealStockfish implements StockfishAdapter {
       }
     }
 
-    // Check if we have evaluations for all legal moves at target depth
+    this.maybeResolveEvaluation(depth, multipv)
+  }
+
+  private maybeResolveEvaluation(depth: number, multipv: number): void {
+    // A final castling line can signal completion without adding a score.
     // MultiPV reports move N when it has evaluated N moves
     // Only resolve when we've reached the requested depth (not earlier depths)
     if (
       depth >= this.targetDepth &&
       multipv === this.legalMoveCount &&
+      this.store[depth] &&
       !this.store[depth].sent
     ) {
       this.store[depth].sent = true
