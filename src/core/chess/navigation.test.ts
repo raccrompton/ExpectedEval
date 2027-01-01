@@ -503,3 +503,25 @@ describe('edge cases', () => {
     expect(isAtEnd(state)).toBe(true)
   })
 })
+
+describe('custom [FEN] header at root position', () => {
+  const CUSTOM_FEN = '4k3/8/8/8/8/8/4P3/4K3 w - - 0 1'
+
+  it('returns the header FEN at path [] and the post-move FEN at path [0]', () => {
+    const game = loadGame(`[SetUp "1"]\n[FEN "${CUSTOM_FEN}"]\n\n1. e4 *`)!
+    expect(getFenAtPath(game, [])).toBe(CUSTOM_FEN)
+    expect(getCurrentFen(createNavigationState(game))).toBe(CUSTOM_FEN)
+    expect(getFenAtPath(game, [0])).toBe('4k3/8/8/8/4P3/8/8/4K3 b - - 0 1')
+  })
+
+  it('returns STARTING_FEN at path [] for a standard PGN without [FEN]', () => {
+    const game = loadGame('1. e4 e5 *')!
+    expect(getFenAtPath(game, [])).toBe(STARTING_FEN)
+  })
+
+  it('falls back to STARTING_FEN for an invalid [FEN] header without throwing', () => {
+    const game = loadGame('[SetUp "1"]\n[FEN "not a valid fen"]\n\n*')!
+    expect(() => getFenAtPath(game, [])).not.toThrow()
+    expect(getFenAtPath(game, [])).toBe(STARTING_FEN)
+  })
+})

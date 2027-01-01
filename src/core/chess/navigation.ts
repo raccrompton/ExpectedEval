@@ -194,12 +194,9 @@ export function getCurrentNodeData(
  * @returns FEN string for the current position
  */
 export function getCurrentFen(state: NavigationState): string {
-  // If at root (empty path), return starting position
-  if (state.currentPath.length === 0) {
-    return STARTING_FEN
-  }
-
-  // Get the starting position from the game headers, or use default
+  // Get the starting position from the game headers, or use default.
+  // This must be resolved even at the root (empty path) so that PGNs with
+  // a custom [FEN] header (puzzles, studies) show the correct ply-0 position.
   const setupFen = state.game.headers.get('FEN') || STARTING_FEN
 
   // Parse the starting position
