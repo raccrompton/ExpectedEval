@@ -571,6 +571,11 @@ async function selectCandidatesByMaiaProbability(
 // STOCKFISH ENRICHMENT
 // ============================================================================
 
+/** Copy a tree's nodes (node fields are plain values; children are copied recursively). */
+function cloneTree(node: TreeNode): TreeNode {
+  return { ...node, children: node.children.map(cloneTree) }
+}
+
 /**
  * Enrich a Maia-only EW result with Stockfish evaluations.
  *
@@ -654,11 +659,14 @@ export async function enrichWithStockfish(
   const enrichedCandidates: EWCandidateResult[] = []
 
   for (const candidate of result.candidates) {
-    // Populate SF evaluations into tree
-    populateSFEvaluations(candidate.tree, sfResults, rootTurn)
+    // Populate SF evaluations into a copy of the tree. The input result is
+    // left untouched so memoised UI (keyed on tree identity) sees a new tree,
+    // and a failed enrichment never leaves a half-filled Maia result behind.
+    const tree = cloneTree(candidate.tree)
+    populateSFEvaluations(tree, sfResults, rootTurn)
 
     // Compute EW(SF) now that we have SF values
-    const { ewSF } = computeExpectedWinrateFromTree(candidate.tree)
+    const { ewSF } = computeExpectedWinrateFromTree(tree)
 
     // Get direct SF evaluation for this candidate move
     const afterMoveFen = applyMove(result.fen, candidate.move)
@@ -674,6 +682,7 @@ export async function enrichWithStockfish(
 
     enrichedCandidates.push({
       ...candidate,
+      tree,
       stockfishWinrate,
       stockfishCp,
       expectedWinrateSF: ewSF,

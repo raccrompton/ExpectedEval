@@ -4,17 +4,23 @@
  * React hook for Expected Winrate calculation with manual trigger.
  *
  * The hook provides a calculate() function to trigger EW calculation using Maia.
- * Stockfish enrichment is available but hidden by default.
+ * Stockfish enrichment runs on demand via enrichWithSF().
  *
  * Flow:
  * 1. User clicks "Analyze Position" → calculate()
  * 2. Status: idle → calculating_maia → complete_maia
- * 3. (Hidden) User clicks "Add SF Analysis" → enrichWithSF()
+ * 3. User selects "SF" in the EW eval toggle → enrichWithSF()
  * 4. Status: complete_maia → enriching_sf → complete
+ *    If Stockfish fails, status goes back to complete_maia (Maia result kept)
+ *    and sfError is set; calling enrichWithSF() again retries.
+ *
+ * Enrichment runs through the shared Stockfish job queue, so it waits for
+ * Win Finder instead of cancelling it (and vice versa).
  */
 
 import { useState, useCallback, useRef, useEffect } from 'react'
 import { useEngines } from '@/contexts'
+import { runStockfishJob, type StockfishAdapter } from '@/core/engine'
 import {
   calculateMaiaOnlyEW,
   enrichWithStockfish,
@@ -51,13 +57,15 @@ export interface UseExpectedWinrateReturn {
   status: EWStatus
   /** Progress info during calculation */
   progress: EWProgressCallback | null
-  /** Error if calculation failed */
+  /** Error if the Maia calculation failed */
   error: Error | null
+  /** Error if Stockfish enrichment failed (the Maia result is kept) */
+  sfError: Error | null
   /** Current algorithm configuration */
   config: EWConfig
   /** Trigger Maia-only EW calculation */
   calculate: () => Promise<void>
-  /** Trigger SF enrichment (available when status is 'complete_maia') */
+  /** Trigger SF enrichment (available when status is 'complete_maia'); also used to retry */
   enrichWithSF: () => Promise<void>
   /** Update algorithm configuration */
   updateConfig: (_partial: Partial<EWConfig>) => void
@@ -75,7 +83,7 @@ export interface UseExpectedWinrateReturn {
  * Hook for Expected Winrate analysis with manual trigger.
  *
  * Provides calculate() to trigger EW calculation using Maia.
- * Provides enrichWithSF() for on-demand Stockfish analysis (hidden by default).
+ * Provides enrichWithSF() for on-demand Stockfish analysis (EWSection calls it when SF is selected).
  *
  * @param currentFen - Current position FEN to analyze
  * @param initialConfig - Optional initial configuration override
@@ -109,6 +117,7 @@ export function useExpectedWinrate(
   const [status, setStatus] = useState<EWStatus>('idle')
   const [progress, setProgress] = useState<EWProgressCallback | null>(null)
   const [error, setError] = useState<Error | null>(null)
+  const [sfError, setSfError] = useState<Error | null>(null)
   const [config, setConfig] = useState<EWConfig>({
     ...DEFAULT_EW_CONFIG,
     ...initialConfig,
@@ -136,6 +145,7 @@ export function useExpectedWinrate(
       currentFenRef.current = fen
       setStatus('calculating_maia')
       setError(null)
+      setSfError(null)
       setProgress(null)
       setResult(null)
 
@@ -171,7 +181,7 @@ export function useExpectedWinrate(
 
   /**
    * Enrich existing result with Stockfish evaluations.
-   * User-triggered action (not automatic).
+   * Called when the user selects SF, or retries after a failure.
    */
   const enrichWithSF = useCallback(async () => {
     if (!stockfish || !result || status !== 'complete_maia') {
@@ -179,34 +189,76 @@ export function useExpectedWinrate(
     }
 
     const fen = result.fen
+    const isStale = () => currentFenRef.current !== fen
     setStatus('enriching_sf')
+    setSfError(null)
     setProgress(null)
 
     const onProgress: OnEWProgress = (progressUpdate) => {
-      if (currentFenRef.current === fen) {
+      if (!isStale()) {
         setProgress(progressUpdate)
       }
     }
 
-    try {
-      await ensureStockfish()
-      const enrichedResult = await enrichWithStockfish(result, stockfish, config, onProgress)
+    // Stop evaluating as soon as the position changes, so a stale run does
+    // not hold the Stockfish queue (and keep Win Finder waiting).
+    const guardedStockfish: StockfishAdapter = {
+      isReady: () => stockfish.isReady(),
+      init: () => stockfish.init(),
+      stop: () => stockfish.stop(),
+      destroy: () => stockfish.destroy(),
+      evaluate: (evalFen, evalConfig) =>
+        isStale()
+          ? Promise.reject(new Error('Position changed'))
+          : stockfish.evaluate(evalFen, evalConfig),
+    }
 
-      // Check if position changed during enrichment
-      if (currentFenRef.current !== fen) {
+    const runEnrichment = () =>
+      runStockfishJob(
+        stockfish,
+        async () => {
+          await ensureStockfish()
+          return enrichWithStockfish(result, guardedStockfish, config, onProgress)
+        },
+        {
+          onWait: () =>
+            onProgress({
+              phase: 'enriching_sf',
+              progress: 0,
+              message: 'Waiting for Win Finder to finish',
+            }),
+        },
+      )
+
+    try {
+      let enrichedResult: EWResult
+      try {
+        enrichedResult = await runEnrichment()
+      } catch (err) {
+        // Another Stockfish user (e.g. the position panel) cancelled one of
+        // our evaluations. Retry once if we are still on the same position.
+        const message = err instanceof Error ? err.message : String(err)
+        if (isStale() || !message.includes('cancelled')) throw err
+        console.warn('SF enrichment was cancelled, retrying once')
+        enrichedResult = await runEnrichment()
+      }
+
+      if (isStale()) {
         return
       }
 
       setResult(enrichedResult)
       setStatus('complete')
     } catch (err) {
-      if (currentFenRef.current !== fen) {
+      if (isStale()) {
         return
       }
 
+      // Keep the Maia result on screen and let the user retry Stockfish.
       const enrichError = err instanceof Error ? err : new Error(String(err))
-      setError(enrichError)
-      setStatus('error')
+      setSfError(enrichError)
+      setProgress(null)
+      setStatus('complete_maia')
       console.error('SF enrichment failed:', enrichError)
     }
   }, [stockfish, ensureStockfish, result, status, config])
@@ -238,6 +290,7 @@ export function useExpectedWinrate(
       setStatus('idle')
       setProgress(null)
       setError(null)
+      setSfError(null)
     }
   }, [currentFen, result])
 
@@ -256,6 +309,7 @@ export function useExpectedWinrate(
     setStatus('idle')
     setProgress(null)
     setError(null)
+    setSfError(null)
     // Clear prediction cache to free memory
     clearPredictionCache()
   }, [])
@@ -265,6 +319,7 @@ export function useExpectedWinrate(
     status,
     progress,
     error,
+    sfError,
     config,
     calculate,
     enrichWithSF,

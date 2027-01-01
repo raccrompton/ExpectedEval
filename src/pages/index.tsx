@@ -88,9 +88,10 @@ export default function Home() {
   }, [handleKeyDown])
 
   useEffect(() => {
-    // Stockfish is now lazily initialised — trigger evaluation once Maia is
-    // ready. evaluatePosition() will call ensureStockfish() internally so SF
-    // loads on first use without blocking the initial page load.
+    // Evaluate the position once Maia is ready. evaluatePosition() calls
+    // ensureStockfish(), so Stockfish is loaded here on the first automatic
+    // evaluation (after Maia, not at page load). It is not deferred until
+    // the user picks SF in the EW panel or runs Win Finder.
     if (
       currentFen &&
       maiaStatus === 'ready' &&
