@@ -13,7 +13,7 @@
 
 import { useState, useCallback, useRef, useEffect } from 'react'
 import { useEngines } from '@/contexts'
-import { logEngineMemory } from '@/core/engine'
+import { logEngineMemory, runStockfishJob } from '@/core/engine'
 import {
   analyzeGameForDisagreements,
   type WinFinderResult,
@@ -128,9 +128,9 @@ export function useWinFinder(): UseWinFinderReturn {
   // Track if analysis should be cancelled
   const shouldCancelRef = useRef(false)
 
-  // Stockfish is lazily initialised — the button is enabled once Maia is ready
-  // and the user has a game loaded. Clicking Analyze Game will trigger
-  // ensureStockfish() which loads SF on demand before the analysis begins.
+  // The button is enabled once Maia is ready and the user has a game loaded.
+  // Clicking Analyze Game calls ensureStockfish(), which loads SF if the
+  // automatic position evaluation has not loaded it already.
   const canAnalyze = Boolean(isInitialized && maia?.isReady() && status !== 'analyzing')
 
   /**
@@ -169,9 +169,8 @@ export function useWinFinder(): UseWinFinderReturn {
         return
       }
 
-      // Lazily initialise Stockfish before analysis begins. This is the first
-      // point we know the user actually wants SF data, so we load it here
-      // rather than at app mount to save iOS Safari memory.
+      // Make sure Stockfish is loaded before analysis begins (usually it
+      // already is, from the automatic position evaluation).
       try {
         await ensureStockfish()
       } catch (sfError) {
@@ -206,13 +205,17 @@ export function useWinFinder(): UseWinFinderReturn {
       }
 
       try {
-        const winFinderResult = await analyzeGameForDisagreements(
-          positions,
-          fullConfig,
-          stockfish,
-          maia,
-          onProgress,
-          () => shouldCancelRef.current,
+        // Queued on the shared Stockfish so EW Stockfish analysis cannot
+        // cancel (or be cancelled by) this run. Waits if EW is using it.
+        const winFinderResult = await runStockfishJob(stockfish, () =>
+          analyzeGameForDisagreements(
+            positions,
+            fullConfig,
+            stockfish,
+            maia,
+            onProgress,
+            () => shouldCancelRef.current,
+          ),
         )
 
         // Check if cancelled

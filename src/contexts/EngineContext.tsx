@@ -40,8 +40,9 @@ interface EngineInstanceContextValue {
   maia: MaiaAdapter | null
   /**
    * True once Maia is ready. Reflects that the Maia-first experience is
-   * usable. Stockfish is lazy — its readiness is tracked separately by
-   * stockfishStatus (starts as 'not_initialized').
+   * usable. Stockfish is not loaded at mount — it loads on the first
+   * evaluatePosition() call (made automatically once Maia is ready); its
+   * readiness is tracked separately by stockfishStatus.
    */
   isInitialized: boolean
   /**
@@ -180,9 +181,11 @@ export function EngineProvider({ children }: EngineProviderProps) {
       setIsMaiaEvaluating(true)
       setMaiaStatus('analyzing')
 
-      // Kick off Maia immediately; Stockfish is initialised lazily in parallel.
-      // We do NOT await ensureStockfish() before starting Maia so Maia results
-      // appear as quickly as possible even on the first evaluation.
+      // Kick off Maia immediately and initialise Stockfish in parallel.
+      // The page calls this automatically once Maia is ready, so this is
+      // where Stockfish normally gets loaded. We do NOT await
+      // ensureStockfish() before starting Maia so Maia results appear as
+      // quickly as possible even on the first evaluation.
       const sfEngine = sfEngineRef.current
 
       const sfPromise: Promise<StockfishEvaluation | null> = sfEngine

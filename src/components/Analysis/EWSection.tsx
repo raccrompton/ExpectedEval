@@ -3,13 +3,15 @@
  *
  * Container for Expected Winrate analysis functionality.
  * Auto-calculates EW using Maia when position changes.
- * Stockfish analysis runs on demand, when the user picks "SF" in the
- * eval source toggle (Stockfish stays lazily initialised until then).
+ * Stockfish EW analysis runs on demand, when the user picks "SF" in the
+ * eval source toggle. (The Stockfish engine itself is already loaded by the
+ * automatic position evaluation; only the EW Stockfish work is deferred.)
  *
  * Features:
  * - Auto-calculation with Maia (fast)
  * - Eval source toggle (Stockfish/Maia); selecting SF starts SF enrichment
  * - SF values are never substituted with Maia values
+ * - If SF fails, Maia results stay visible and SF can be retried
  * - Expandable candidate moves with EW and play probability
  * - Tree nodes with tree connectors showing eval
  * - Hover tooltips with full details
@@ -89,6 +91,7 @@ export function EWSection({ fen, isEngineReady: _isEngineReady, onNavigate }: EW
     status,
     progress,
     error,
+    sfError,
     config: _config,
     calculate,
     enrichWithSF,
@@ -110,18 +113,19 @@ export function EWSection({ fen, isEngineReady: _isEngineReady, onNavigate }: EW
     })
   }, [settings, updateConfig])
 
-  // Selecting SF starts Stockfish analysis for the current Maia result.
-  // This is the only place SF is started for EW, so Stockfish stays
-  // uninitialised (memory-friendly on iOS Safari) until the user asks for it.
+  // Selecting SF starts Stockfish EW analysis for the current Maia result.
+  // After a failure we wait for the user to press "Try Stockfish again"
+  // rather than retrying in a loop.
   useEffect(() => {
-    if (evalSource === 'stockfish' && canEnrichSF) {
+    if (evalSource === 'stockfish' && canEnrichSF && !sfError) {
       void enrichWithSF()
     }
-  }, [evalSource, canEnrichSF, enrichWithSF])
+  }, [evalSource, canEnrichSF, sfError, enrichWithSF])
 
   const isCalculatingMaia = status === 'calculating_maia'
   const isEnrichingSF = status === 'enriching_sf'
   const isIdle = status === 'idle'
+  const isMaiaError = status === 'error'
   // Show results when Maia is done (keep them visible while SF runs)
   const hasResult =
     (status === 'complete_maia' || status === 'enriching_sf' || status === 'complete') &&
@@ -144,8 +148,8 @@ export function EWSection({ fen, isEngineReady: _isEngineReady, onNavigate }: EW
         </div>
       </div>
 
-      {/* Show analyze button when idle */}
-      {isIdle && (
+      {/* Show analyze button when idle, or to try again after a Maia failure */}
+      {(isIdle || isMaiaError) && (
         <div className="ew-idle" data-testid="ew-idle">
           <div className="ew-description">
             <p className="ew-headline">
@@ -172,14 +176,14 @@ export function EWSection({ fen, isEngineReady: _isEngineReady, onNavigate }: EW
             onClick={calculate}
             disabled={!canCalculate}
           >
-            {canCalculate ? 'Analyze Position' : 'Loading...'}
+            {!canCalculate ? 'Loading...' : isMaiaError ? 'Try Again' : 'Analyze Position'}
           </button>
         </div>
       )}
 
       {/* Show status during calculation */}
       {isCalculatingMaia && (
-        <div className="ew-status" data-testid="ew-status">
+        <div className="ew-status" data-testid="ew-status" role="status" aria-live="polite">
           <span style={{ color: getStatusColor(status) }}>
             {progress
               ? `${progress.phase}: ${progress.message}`
@@ -188,7 +192,7 @@ export function EWSection({ fen, isEngineReady: _isEngineReady, onNavigate }: EW
         </div>
       )}
       {isEnrichingSF && (
-        <div className="ew-status" data-testid="ew-status">
+        <div className="ew-status" data-testid="ew-status" role="status" aria-live="polite">
           <span style={{ color: getStatusColor(status) }}>
             {progress
               ? `Running Stockfish: ${progress.message}`
@@ -249,7 +253,7 @@ export function EWSection({ fen, isEngineReady: _isEngineReady, onNavigate }: EW
       )}
 
       {error && (
-        <div className="ew-error">
+        <div className="ew-error" role="alert">
           Error: {error.message}
         </div>
       )}
@@ -259,6 +263,8 @@ export function EWSection({ fen, isEngineReady: _isEngineReady, onNavigate }: EW
           result={result}
           evalSource={evalSource}
           onEvalSourceChange={setEvalSource}
+          sfError={sfError}
+          onRetrySF={() => void enrichWithSF()}
           onNavigate={onNavigate}
         />
       )}
@@ -437,6 +443,10 @@ interface EWResultsProps {
   result: EWResult
   evalSource: EvalSource
   onEvalSourceChange: (_source: EvalSource) => void
+  /** Stockfish enrichment error (shown in the SF view with a retry button) */
+  sfError: Error | null
+  /** Retry Stockfish enrichment */
+  onRetrySF: () => void
   onNavigate?: (_fen: string) => void
 }
 
@@ -448,6 +458,8 @@ function EWResults({
   result,
   evalSource,
   onEvalSourceChange,
+  sfError,
+  onRetrySF,
   onNavigate,
 }: EWResultsProps) {
   // Best EW across candidates for the selected source (null if none available)
@@ -503,6 +515,22 @@ function EWResults({
           </label>
         </div>
       </div>
+
+      {evalSource === 'stockfish' && sfError && (
+        <div className="sf-error" data-testid="ew-sf-error" role="alert">
+          <span>
+            Stockfish analysis failed: {sfError.message}. Maia results are still available.
+          </span>
+          <button
+            type="button"
+            className="retry-button"
+            data-testid="ew-sf-retry"
+            onClick={onRetrySF}
+          >
+            Try Stockfish again
+          </button>
+        </div>
+      )}
 
       <EWTree
         candidates={result.candidates}
@@ -617,6 +645,40 @@ function EWResults({
         .radio-option input {
           margin: 0;
           accent-color: var(--color-primary, #FFE000);
+        }
+
+        .sf-error {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: var(--space-md, 16px);
+          color: var(--color-error, #FF3333);
+          font-size: var(--font-xs, 11px);
+          font-family: var(--font-mono);
+          padding: var(--space-sm, 8px);
+          background: var(--color-error-bg, rgba(255, 51, 51, 0.1));
+          border-left: var(--border-thick, 3px) solid var(--color-error, #FF3333);
+        }
+
+        .retry-button {
+          flex-shrink: 0;
+          background: var(--color-primary, #FFE000);
+          color: var(--color-background, #0a0a0a);
+          border: none;
+          padding: var(--space-xs, 4px) var(--space-md, 16px);
+          cursor: pointer;
+          font-weight: 700;
+          font-size: var(--font-xs, 11px);
+          font-family: var(--font-mono);
+          text-transform: uppercase;
+          letter-spacing: 0.08em;
+        }
+
+        .retry-button:hover,
+        .retry-button:focus-visible {
+          background: var(--color-background, #0a0a0a);
+          color: var(--color-primary, #FFE000);
+          outline: 2px solid var(--color-primary, #FFE000);
         }
 
         .ew-meta {

@@ -93,6 +93,13 @@ export { MaiaModelStorage } from './storage'
 export { logEngineMemory } from './memoryDebug'
 
 // ============================================================================
+// Stockfish Job Queue (stops long SF jobs from cancelling each other)
+// ============================================================================
+
+export { runStockfishJob } from './stockfishQueue'
+export type { StockfishJobOptions } from './stockfishQueue'
+
+// ============================================================================
 // Factory Functions
 // ============================================================================
 
