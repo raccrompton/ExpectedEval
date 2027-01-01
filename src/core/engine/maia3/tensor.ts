@@ -248,6 +248,30 @@ export function mirrorFEN(fen: string): string {
 // ---------------------------------------------------------------------------
 
 /**
+ * Preprocesses a FEN position into board tokens ONLY (skipping legal-move
+ * generation and the 4352-element legal-move mask).
+ *
+ * Produces a bit-identical `boardTokens` Float32Array to `preprocessMaia3(fen)`
+ * at a fraction of the CPU and memory cost. Used by value-only inference paths
+ * (such as Win Finder) that never inspect the policy head.
+ *
+ * @param fen - FEN string for the position to analyse
+ * @returns Float32Array of length 768 (64 × 12)
+ */
+export function preprocessMaia3TokensOnly(fen: string): Float32Array {
+  const activeColor = fen.split(' ')[1]
+
+  if (activeColor !== 'w' && activeColor !== 'b') {
+    throw new Error(`Invalid FEN (unexpected active color "${activeColor}"): ${fen}`)
+  }
+
+  // Mirror Black-to-move positions so the model always sees White to move
+  const normalizedFen = activeColor === 'b' ? mirrorFEN(fen) : fen
+
+  return boardToMaia3Tokens(normalizedFen)
+}
+
+/**
  * Preprocesses a FEN position for Maia 3 inference.
  *
  * If it is Black's turn the board is mirrored to White's perspective before

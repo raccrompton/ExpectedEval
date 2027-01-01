@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest'
-import { preprocessMaia3, mirrorMove, MAIA3_MOVE_VOCAB_SIZE } from './tensor'
+import {
+  preprocessMaia3,
+  preprocessMaia3TokensOnly,
+  mirrorMove,
+  MAIA3_MOVE_VOCAB_SIZE,
+} from './tensor'
 
 const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1'
 const START_FEN_BLACK = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1'
@@ -38,5 +43,27 @@ describe('mirrorMove', () => {
 
   it('mirrors a promotion: e7e8q -> e2e1q', () => {
     expect(mirrorMove('e7e8q')).toBe('e2e1q')
+  })
+})
+
+describe('preprocessMaia3TokensOnly', () => {
+  it('produces bit-identical boardTokens to preprocessMaia3 for White and Black positions', () => {
+    const fens = [
+      START_FEN,
+      START_FEN_BLACK,
+      'r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4',
+      'r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R b KQkq - 1 1',
+    ]
+
+    for (const fen of fens) {
+      const full = preprocessMaia3(fen).boardTokens
+      const tokensOnly = preprocessMaia3TokensOnly(fen)
+      expect(tokensOnly.length).toBe(full.length)
+      expect(Array.from(tokensOnly)).toEqual(Array.from(full))
+    }
+  })
+
+  it('throws on an invalid FEN', () => {
+    expect(() => preprocessMaia3TokensOnly('not a fen')).toThrow()
   })
 })

@@ -272,6 +272,15 @@ export interface MaiaAdapter {
   predictBatch(_fens: string[], _config?: Partial<MaiaConfig>): Promise<MaiaEvaluation[]>
 
   /**
+   * Predict ONLY win probabilities (value head) for multiple positions in a
+   * batched inference call, skipping policy head execution, transfer, and
+   * decoding. Optional — callers fall back to `predictBatch` when absent.
+   *
+   * @returns side-to-move win probabilities (0.0 to 1.0) in the same order as input fens
+   */
+  predictValuesBatch?(_fens: string[], _config?: Partial<MaiaConfig>): Promise<number[]>
+
+  /**
    * Clean up resources. Call when done with the engine.
    */
   destroy(): void
