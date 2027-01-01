@@ -47,8 +47,11 @@ export interface EWTableLine {
   /** Array of cells, one per ply column */
   moves: EWTableCell[]
 
-  /** Line-specific expected winrate (eval at leaf node) */
+  /** Line-specific expected winrate (Maia eval at leaf node) */
   lineEW: number | null
+
+  /** Stockfish eval at the same leaf node (null until SF analysis has run) */
+  lineEWSF?: number | null
 
   /** Cumulative probability of reaching this exact line's end position */
   likelihood: number
@@ -335,6 +338,7 @@ function buildAlternativeRows(
           id: `alt-${plyIndex}-${altNode.san}`,
           moves: altCells,
           lineEW: altLeaf.maiaWinrate,
+          lineEWSF: altLeaf.sfWinrate,
           likelihood: altLikelihood,
           branchDepth: plyIndex,
           parentLineId: 'mainline',
@@ -559,6 +563,7 @@ function buildPly1BranchAlternatives(
           id: `${ply0RowId}-alt-${plyIndex}-${altNode.san}`,
           moves: altCells,
           lineEW: altLeaf.maiaWinrate,
+          lineEWSF: altLeaf.sfWinrate,
           likelihood: altLikelihood,
           branchDepth: plyIndex,
           parentLineId: ply0RowId,
@@ -614,6 +619,7 @@ function buildDefaultModeRows(
       id: rowId,
       moves: cells,
       lineEW: leaf.maiaWinrate,
+      lineEWSF: leaf.sfWinrate,
       likelihood,
       branchDepth: 0,
       parentLineId: null,
@@ -656,6 +662,7 @@ function buildFocusedModeRows(
     id: focusedRowId,
     moves: cells,
     lineEW: leaf.maiaWinrate,
+    lineEWSF: leaf.sfWinrate,
     likelihood,
     branchDepth: 0,
     parentLineId: null,

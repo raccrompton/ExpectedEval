@@ -230,7 +230,7 @@ interface EWTableRowProps {
 function EWTableRow({
   row,
   maxPly,
-  evalSource: _evalSource,
+  evalSource,
   expandedCells,
   onCellToggle,
   onNavigate,
@@ -238,8 +238,9 @@ function EWTableRow({
 }: EWTableRowProps) {
   const isMainline = row.id === 'mainline'
 
-  // Get Line EW (from leaf node)
-  const lineEW = row.lineEW
+  // Get Line EW (from leaf node) for the selected eval source.
+  // Never fall back to Maia when Stockfish is selected.
+  const lineEW = evalSource === 'stockfish' ? (row.lineEWSF ?? null) : row.lineEW
 
   return (
     <tr

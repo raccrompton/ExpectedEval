@@ -3,12 +3,13 @@
  *
  * Container for Expected Winrate analysis functionality.
  * Auto-calculates EW using Maia when position changes.
- * Provides optional Stockfish enrichment on demand.
+ * Stockfish analysis runs on demand, when the user picks "SF" in the
+ * eval source toggle (Stockfish stays lazily initialised until then).
  *
  * Features:
  * - Auto-calculation with Maia (fast)
- * - Optional SF enrichment button
- * - Eval source toggle (Stockfish/Maia)
+ * - Eval source toggle (Stockfish/Maia); selecting SF starts SF enrichment
+ * - SF values are never substituted with Maia values
  * - Expandable candidate moves with EW and play probability
  * - Tree nodes with tree connectors showing eval
  * - Hover tooltips with full details
@@ -23,6 +24,14 @@ import { EWTable } from './EWTable'
 
 /** Evaluation source for displaying winrates in the EW tree */
 type EvalSource = 'stockfish' | 'maia'
+
+/**
+ * Returns the candidate's EW for the selected source.
+ * Returns null for Stockfish until SF analysis has run — never the Maia value.
+ */
+function getCandidateEW(candidate: EWCandidateResult, evalSource: EvalSource): number | null {
+  return evalSource === 'stockfish' ? candidate.expectedWinrateSF : candidate.expectedWinrateMaia
+}
 
 interface EWSectionProps {
   /** Current position FEN to calculate EW for */
@@ -82,8 +91,10 @@ export function EWSection({ fen, isEngineReady: _isEngineReady, onNavigate }: EW
     error,
     config: _config,
     calculate,
+    enrichWithSF,
     updateConfig,
     canCalculate,
+    canEnrichSF,
   } = useExpectedWinrate(fen)
 
   const [showConfig, setShowConfig] = useState(false)
@@ -99,11 +110,21 @@ export function EWSection({ fen, isEngineReady: _isEngineReady, onNavigate }: EW
     })
   }, [settings, updateConfig])
 
+  // Selecting SF starts Stockfish analysis for the current Maia result.
+  // This is the only place SF is started for EW, so Stockfish stays
+  // uninitialised (memory-friendly on iOS Safari) until the user asks for it.
+  useEffect(() => {
+    if (evalSource === 'stockfish' && canEnrichSF) {
+      void enrichWithSF()
+    }
+  }, [evalSource, canEnrichSF, enrichWithSF])
+
   const isCalculatingMaia = status === 'calculating_maia'
+  const isEnrichingSF = status === 'enriching_sf'
   const isIdle = status === 'idle'
-  // Show results when Maia is done
+  // Show results when Maia is done (keep them visible while SF runs)
   const hasResult =
-    (status === 'complete_maia' || status === 'complete') &&
+    (status === 'complete_maia' || status === 'enriching_sf' || status === 'complete') &&
     result !== null
 
   return (
@@ -163,6 +184,15 @@ export function EWSection({ fen, isEngineReady: _isEngineReady, onNavigate }: EW
             {progress
               ? `${progress.phase}: ${progress.message}`
               : 'Calculating...'}
+          </span>
+        </div>
+      )}
+      {isEnrichingSF && (
+        <div className="ew-status" data-testid="ew-status">
+          <span style={{ color: getStatusColor(status) }}>
+            {progress
+              ? `Running Stockfish: ${progress.message}`
+              : 'Running Stockfish...'}
           </span>
         </div>
       )}
@@ -412,7 +442,7 @@ interface EWResultsProps {
 
 /**
  * Displays EW calculation results including summary stats, candidate moves, and tree.
- * Shows only Maia-based results (SF hidden for now).
+ * Values follow the selected eval source; SF values show "—" until SF has run.
  */
 function EWResults({
   result,
@@ -420,16 +450,31 @@ function EWResults({
   onEvalSourceChange,
   onNavigate,
 }: EWResultsProps) {
-  const bestCandidate = result.candidates[0]
+  // Best EW across candidates for the selected source (null if none available)
+  const bestEW = useMemo(() => {
+    let best: number | null = null
+    for (const candidate of result.candidates) {
+      const ew = getCandidateEW(candidate, evalSource)
+      if (ew !== null && (best === null || ew > best)) {
+        best = ew
+      }
+    }
+    return best
+  }, [result.candidates, evalSource])
 
   return (
     <div className="ew-results" data-testid="ew-results">
-      {/* Summary row: EW Maia value only */}
+      {/* Summary row: best EW for the selected eval source */}
       <div className="ew-summary-row">
         <div className="summary-box">
           <span className="summary-label">Expected Winrate:</span>
-          <span className="summary-value" data-testid="ew-maia-value">
-            {bestCandidate ? formatWinrate(bestCandidate.expectedWinrateMaia) : 'N/A'}
+          <span
+            className="summary-value"
+            data-testid={evalSource === 'stockfish' ? 'ew-sf-value' : 'ew-maia-value'}
+          >
+            {bestEW !== null
+              ? formatWinrate(bestEW)
+              : evalSource === 'stockfish' ? '—' : 'N/A'}
           </span>
         </div>
 
@@ -614,12 +659,12 @@ function EWTree({ candidates, evalSource, onNavigate }: EWTreeProps) {
   // Sort candidates once and memoize
   const sortedCandidates = useMemo(() => {
     return [...candidates].sort((a, b) => {
-      const ewA = evalSource === 'stockfish'
-        ? (a.expectedWinrateSF ?? a.expectedWinrateMaia)
-        : a.expectedWinrateMaia
-      const ewB = evalSource === 'stockfish'
-        ? (b.expectedWinrateSF ?? b.expectedWinrateMaia)
-        : b.expectedWinrateMaia
+      const ewA = getCandidateEW(a, evalSource)
+      const ewB = getCandidateEW(b, evalSource)
+      // Candidates without a value (SF not run yet) keep their order, at the end
+      if (ewA === null && ewB === null) return 0
+      if (ewA === null) return 1
+      if (ewB === null) return -1
       return ewB - ewA
     }).slice(0, MAX_DISPLAYED_CANDIDATES)
   }, [candidates, evalSource])
@@ -737,10 +782,7 @@ function CandidateColumn({ candidates, selectedIndex, evalSource, onSelect }: Ca
     <div className="candidate-column" data-testid="ew-candidate-column">
       <div className="column-header">CANDIDATE</div>
       {candidates.map((candidate, i) => {
-        const ew =
-          evalSource === 'stockfish'
-            ? (candidate.expectedWinrateSF ?? candidate.expectedWinrateMaia)
-            : candidate.expectedWinrateMaia
+        const ew = getCandidateEW(candidate, evalSource)
 
         return (
           <div
@@ -751,7 +793,7 @@ function CandidateColumn({ candidates, selectedIndex, evalSource, onSelect }: Ca
             onClick={() => onSelect(i)}
           >
             <span className="move-san">{candidate.san}</span>
-            <span className="move-ew">EW: {formatWinrate(ew)}</span>
+            <span className="move-ew">EW: {ew !== null ? formatWinrate(ew) : '—'}</span>
             <span className="move-maia">Maia: {formatWinrate(candidate.maiaWinrate)}</span>
           </div>
         )

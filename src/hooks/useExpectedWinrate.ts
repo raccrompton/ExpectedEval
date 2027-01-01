@@ -4,12 +4,12 @@
  * React hook for Expected Winrate calculation with manual trigger.
  *
  * The hook provides a calculate() function to trigger EW calculation using Maia.
- * Stockfish enrichment is available but hidden by default.
+ * Stockfish enrichment runs on demand via enrichWithSF().
  *
  * Flow:
  * 1. User clicks "Analyze Position" → calculate()
  * 2. Status: idle → calculating_maia → complete_maia
- * 3. (Hidden) User clicks "Add SF Analysis" → enrichWithSF()
+ * 3. User selects "SF" in the EW eval toggle → enrichWithSF()
  * 4. Status: complete_maia → enriching_sf → complete
  */
 
@@ -75,7 +75,7 @@ export interface UseExpectedWinrateReturn {
  * Hook for Expected Winrate analysis with manual trigger.
  *
  * Provides calculate() to trigger EW calculation using Maia.
- * Provides enrichWithSF() for on-demand Stockfish analysis (hidden by default).
+ * Provides enrichWithSF() for on-demand Stockfish analysis (EWSection calls it when SF is selected).
  *
  * @param currentFen - Current position FEN to analyze
  * @param initialConfig - Optional initial configuration override
