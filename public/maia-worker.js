@@ -4,13 +4,13 @@
  * Messages FROM main thread:
  *   { type: 'init', modelUrl, modelVersion }
  *   { type: 'download' }
- *   { type: 'inference', id, tokens, eloSelfs, eloOppos, batchSize }
+ *   { type: 'inference', id, tokens, eloSelfs, eloOppos, batchSize, valueOnly }
  *
  * Messages TO main thread:
  *   { type: 'status', status }
  *   { type: 'progress', progress }
  *   { type: 'error', message, id? }
- *   { type: 'inference-result', id, logitsMove, logitsValue }
+ *   { type: 'inference-result', id, logitsMove?, logitsValue }
  */
 
 importScripts('/ort/ort.wasm.min.js')
@@ -174,7 +174,7 @@ self.onmessage = async (e) => {
           return
         }
 
-        const { id, tokens, eloSelfs, eloOppos, batchSize } = msg
+        const { id, tokens, eloSelfs, eloOppos, batchSize, valueOnly } = msg
 
         const feeds = {
           tokens: new ORT.Tensor('float32', new Float32Array(tokens), [
@@ -190,20 +190,17 @@ self.onmessage = async (e) => {
           ]),
         }
 
-        const result = await session.run(feeds)
-
-        const logitsMove = new Float32Array(result.logits_move.data)
-        const logitsValue = new Float32Array(result.logits_value.data)
-
-        postMessage(
-          {
-            type: 'inference-result',
-            id,
-            logitsMove: logitsMove.buffer,
-            logitsValue: logitsValue.buffer,
-          },
-          [logitsMove.buffer, logitsValue.buffer],
-        )
+        const result = valueOnly
+          ? await session.run(feeds, ['logits_value'])
+          : await session.run(feeds)
+        const logitsValue = new Float32Array(result.logits_value.data).buffer
+        const response = { type: 'inference-result', id, logitsValue }
+        const transfers = [logitsValue]
+        if (!valueOnly) {
+          response.logitsMove = new Float32Array(result.logits_move.data).buffer
+          transfers.push(response.logitsMove)
+        }
+        postMessage(response, transfers)
         break
       }
     }
