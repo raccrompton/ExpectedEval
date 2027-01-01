@@ -310,6 +310,7 @@ describe('RealStockfish race-condition handling', () => {
     // WDL (500/400/100) so any of the legal moves is acceptable —
     // assert it's one of them rather than pinning a specific tiebreak.
     expect(MOVES).toContain(result.bestMove)
-    expect(Object.keys(result.moveEvaluations).sort()).toEqual([...MOVES].sort())
+    expect(result.moveEvaluations).toBeDefined()
+    expect(Object.keys(result.moveEvaluations!).sort()).toEqual([...MOVES].sort())
   })
 })
