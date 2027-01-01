@@ -4,13 +4,13 @@
  * Messages FROM main thread:
  *   { type: 'init', modelUrl, modelVersion }
  *   { type: 'download' }
- *   { type: 'inference', id, tokens, eloSelfs, eloOppos, batchSize }
+ *   { type: 'inference', id, tokens, eloSelfs, eloOppos, batchSize, valueOnly }
  *
  * Messages TO main thread:
  *   { type: 'status', status }
  *   { type: 'progress', progress }
  *   { type: 'error', message, id? }
- *   { type: 'inference-result', id, logitsMove, logitsValue }
+ *   { type: 'inference-result', id, logitsMove?, logitsValue }
  */
 
 importScripts('/ort/ort.wasm.min.js')
@@ -174,36 +174,38 @@ self.onmessage = async (e) => {
           return
         }
 
-        const { id, tokens, eloSelfs, eloOppos, batchSize } = msg
+        const { id, tokens, eloSelfs, eloOppos, batchSize, valueOnly } = msg
 
-        const feeds = {
-          tokens: new ORT.Tensor('float32', new Float32Array(tokens), [
+        const feeds = {}
+        let result
+        try {
+          feeds.tokens = new ORT.Tensor('float32', new Float32Array(tokens), [
             batchSize,
             64,
             12,
-          ]),
-          elo_self: new ORT.Tensor('float32', new Float32Array(eloSelfs), [
+          ])
+          feeds.elo_self = new ORT.Tensor('float32', new Float32Array(eloSelfs), [
             batchSize,
-          ]),
-          elo_oppo: new ORT.Tensor('float32', new Float32Array(eloOppos), [
+          ])
+          feeds.elo_oppo = new ORT.Tensor('float32', new Float32Array(eloOppos), [
             batchSize,
-          ]),
+          ])
+
+          result = valueOnly
+            ? await session.run(feeds, ['logits_value'])
+            : await session.run(feeds)
+          const logitsValue = new Float32Array(result.logits_value.data).buffer
+          const response = { type: 'inference-result', id, logitsValue }
+          const transfers = [logitsValue]
+          if (!valueOnly) {
+            response.logitsMove = new Float32Array(result.logits_move.data).buffer
+            transfers.push(response.logitsMove)
+          }
+          postMessage(response, transfers)
+        } finally {
+          for (const tensor of Object.values(feeds)) tensor.dispose()
+          for (const tensor of Object.values(result ?? {})) tensor.dispose()
         }
-
-        const result = await session.run(feeds)
-
-        const logitsMove = new Float32Array(result.logits_move.data)
-        const logitsValue = new Float32Array(result.logits_value.data)
-
-        postMessage(
-          {
-            type: 'inference-result',
-            id,
-            logitsMove: logitsMove.buffer,
-            logitsValue: logitsValue.buffer,
-          },
-          [logitsMove.buffer, logitsValue.buffer],
-        )
         break
       }
     }
