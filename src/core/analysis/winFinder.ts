@@ -194,6 +194,11 @@ interface PreparedPosition {
   sfSpread: number
 }
 
+/** A prepared position plus whether its single transient retry is spent. */
+interface RetryablePosition extends PreparedPosition {
+  retried: boolean
+}
+
 async function preparePosition(
   fen: string,
   stockfish: StockfishAdapter,
@@ -450,38 +455,46 @@ export async function analyzeGameForDisagreements(
     if (isCancelled?.()) throw new WinFinderCancelledError()
   }
 
-  // Handle rejections immediately, even when Maia is still running. A retry
-  // stays inside this stage so the next SF search can never race it.
-  async function prepare(index: number): Promise<PreparedPosition | undefined> {
+  // Main retries a position at most ONCE after a plain 'cancelled' error,
+  // whichever engine raised it (its retry re-runs the whole position, so a
+  // second failure in either engine drops it). The branch splits the work
+  // into an SF stage and a Maia stage but shares that single retry between
+  // them via `retried`. Caller cancellation is never retried.
+  const isTransient = (error: unknown) =>
+    !(error instanceof WinFinderCancelledError) && !isCancelled?.() && String(error).includes('cancelled')
+
+  // Handle rejections immediately, even when Maia is still running. An SF
+  // retry stays inside this stage so the next SF search can never race it.
+  async function prepare(index: number): Promise<RetryablePosition | undefined> {
     const { fen } = positionsToAnalyze[index]
-    for (let attempt = 0; attempt < 2; attempt++) {
+    let retried = false
+    for (;;) {
       try {
-        return await preparePosition(fen, stockfish, config, checkCancel)
+        return { ...(await preparePosition(fen, stockfish, config, checkCancel)), retried }
       } catch (error) {
-        if (error instanceof WinFinderCancelledError || isCancelled?.()) return
-        if (attempt === 0 && String(error).includes('cancelled')) {
+        if (!retried && isTransient(error)) {
+          retried = true
           console.warn(`[WinFinder] Position ${index} cancelled, retrying...`)
           await yieldToUI()
           continue
         }
-        console.error(`[WinFinder] Error analyzing position ${index}:`, error)
+        if (!(error instanceof WinFinderCancelledError) && !isCancelled?.()) {
+          console.error(`[WinFinder] Error analyzing position ${index}:`, error)
+        }
         return
       }
     }
   }
 
-  // Main retried a position once after a plain 'cancelled' error from
-  // either engine. SF retries live in prepare(); this is the Maia half. It
-  // reuses the finished SF result, so it never starts a second SF search
-  // while the next position's prefetch is running. Caller cancellation
-  // (checked before and after the yield) is never retried.
-  async function maiaValues(prepared: PreparedPosition, minimum: number, index: number) {
+  // The Maia half of the shared retry: only if prepare() did not already
+  // spend it. It reuses the finished SF result, so it never starts a second
+  // SF search while the next position's prefetch is running. Caller
+  // cancellation (checked before and after the yield) is never retried.
+  async function maiaValues(prepared: RetryablePosition, minimum: number, index: number) {
     try {
       return await qualifyingValues(prepared, maia, config, minimum, checkCancel)
     } catch (error) {
-      if (error instanceof WinFinderCancelledError || isCancelled?.() || !String(error).includes('cancelled')) {
-        throw error
-      }
+      if (prepared.retried || !isTransient(error)) throw error
       console.warn(`[WinFinder] Position ${index} cancelled, retrying...`)
       await yieldToUI()
       checkCancel()
@@ -489,7 +502,7 @@ export async function analyzeGameForDisagreements(
     }
   }
 
-  let pending: Promise<PreparedPosition | undefined> | undefined
+  let pending: Promise<RetryablePosition | undefined> | undefined
   try {
     for (const [i, pos] of positionsToAnalyze.entries()) {
       if (isCancelled?.()) break

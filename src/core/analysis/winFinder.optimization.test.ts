@@ -235,15 +235,17 @@ describe('Win Finder transient Maia cancellation', () => {
 
   // Slow SF so the prefetched search is still running while Maia retries,
   // and Maia batches that reject with a plain 'cancelled' on chosen calls.
-  async function adapters(failOn: number[], onFail?: () => void) {
+  async function adapters(failOn: number[], onFail?: () => void, sfFailOn: number[] = []) {
     const { sf, maia } = await engines()
     const evaluate = sf.evaluate.bind(sf)
     let active = 0
     let peak = 0
+    let searches = 0
     sf.evaluate = async (fen, evalOpts) => {
       peak = Math.max(peak, ++active)
       try {
         await new Promise(resolve => setTimeout(resolve, 5))
+        if (sfFailOn.includes(++searches)) throw new Error('cancelled')
         return await evaluate(fen, evalOpts)
       } finally {
         active--
@@ -274,6 +276,19 @@ describe('Win Finder transient Maia cancellation', () => {
     expect(result.positions).toHaveLength(failOn.length === 1 ? 4 : 3)
     expect(branch.predict).toHaveBeenCalledTimes(positions.length + 1)
     expect(main.predict).toHaveBeenCalledTimes(positions.length + 1)
+    expect(branch.stats().peak).toBe(1)
+  })
+
+  // Main allows ONE retry per position, shared by both engines: SF failing
+  // once and then Maia failing once drops the position.
+  it('shares one retry per position across a Stockfish and a Maia cancellation', async () => {
+    const main = await adapters([1], undefined, [1])
+    const expected = await mainAnalyzeGameForDisagreements(positions, opts, main.sf, main.maia)
+    const branch = await adapters([1], undefined, [1])
+    const result = await analyzeGameForDisagreements(positions, opts, branch.sf, branch.maia)
+    expect(strip(result)).toStrictEqual(strip(expected))
+    expect(result.positions.map(p => p.ply)).toEqual([1, 2, 3])
+    expect(branch.predict).toHaveBeenCalledTimes(positions.length)
     expect(branch.stats().peak).toBe(1)
   })
 
