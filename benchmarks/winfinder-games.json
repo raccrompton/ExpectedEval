@@ -1,0 +1,26 @@
+{
+  "description": "Win Finder benchmark corpus. Positions are counted with skipFirstPly=20 (ply >= 20).",
+  "games": [
+    {
+      "id": "pirc-98ply",
+      "description": "Lichess bullet game, Pirc Defense: Classical Variation (copied verbatim from scripts/test-game.pgn)",
+      "plies": 98,
+      "expectedAnalyzedPositions": 79,
+      "pgn": "[Event \"rated bullet game\"]\n[Site \"https://lichess.org/vp9XNtOO\"]\n[Date \"2026.05.16\"]\n[Round \"-\"]\n[White \"StillLearningChess\"]\n[Black \"BernardLunder\"]\n[Result \"0-1\"]\n[GameId \"vp9XNtOO\"]\n[UTCDate \"2026.05.16\"]\n[UTCTime \"04:10:09\"]\n[WhiteElo \"1582\"]\n[BlackElo \"1582\"]\n[WhiteRatingDiff \"-6\"]\n[BlackRatingDiff \"+6\"]\n[Variant \"Standard\"]\n[TimeControl \"120+1\"]\n[ECO \"B08\"]\n[Opening \"Pirc Defense: Classical Variation\"]\n[Termination \"Time forfeit\"]\n[Annotator \"lichess.org\"]\n\n1. e4 d6 2. d4 Nf6 3. Nc3 g6 4. Nf3 Bg7 { B08 Pirc Defense: Classical Variation } 5. Bd3 O-O 6. e5 dxe5 7. dxe5 Nfd7 8. O-O Nb6 9. Re1 Nc6 10. Be3 Bg4 11. h3 Be6 12. Be2 Nxe5 13. Nxe5 Bxe5 14. Qc1 c6 15. Bh6 Bg7 16. Bxg7 Kxg7 17. Qf4 Qd6 18. Qf3 Rad8 19. Ne4 Qc7 20. Ng5 Bd5 21. Qg4 h6 22. Ne4 f5 23. Qg3 Qxg3 24. Nxg3 e5 25. b3 e4 26. c4 Bf7 27. Nf1 Nd7 28. Ne3 Ne5 29. Rad1 Nd3 30. Bxd3 Rxd3 31. Rxd3 exd3 32. Rd1 Rd8 33. Nf1 b5 34. cxb5 cxb5 35. Nd2 a5 36. Nf3 a4 37. bxa4 bxa4 38. a3 Bb3 39. Rd2 Bc2 40. Ne5 Rd5 41. Nc4 Rb5 42. Ne3 Rb1+ 43. Kh2 Rb2 44. Nc4 Ra2 45. Kg3 Kf6 46. Kf3 Ke6 47. Ke3 Kd5 48. Nb6+ Kc5 49. Nd7+ Kd6 { Black wins on time. } 0-1"
+    },
+    {
+      "id": "ruy-lopez-40ply",
+      "description": "Closed Ruy Lopez, 40 plies (from scripts/bs-safari-winfinder.mjs) — fast smoke game",
+      "plies": 40,
+      "expectedAnalyzedPositions": 21,
+      "pgn": "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Be7 6. Re1 b5 7. Bb3 d6 8. c3 O-O 9. h3 Na5 10. Bc2 c5 11. d4 Qc7 12. Nbd2 cxd4 13. cxd4 Nc6 14. Nb3 a5 15. Be3 a4 16. Nbd2 Bd7 17. Rc1 Qb7 18. Bb1 Rfe8 19. d5 Nb4 20. Nf1 Rac8"
+    },
+    {
+      "id": "sicilian-tactical-70ply",
+      "description": "Tal vs Larsen, Candidates 1965 game 10 — Sicilian Scheveningen with a Nd5 piece sacrifice, 73 plies",
+      "plies": 73,
+      "expectedAnalyzedPositions": 54,
+      "pgn": "[Event \"Candidates Semifinal\"]\n[Site \"Bled SLO\"]\n[Date \"1965.??.??\"]\n[Round \"10\"]\n[White \"Tal, Mikhail\"]\n[Black \"Larsen, Bent\"]\n[Result \"1-0\"]\n[ECO \"B82\"]\n[Opening \"Sicilian Defense: Scheveningen Variation\"]\n\n1. e4 c5 2. Nf3 Nc6 3. d4 cxd4 4. Nxd4 e6 5. Nc3 d6 6. Be3 Nf6 7. f4 Be7 8. Qf3 O-O 9. O-O-O Qc7 10. Ndb5 Qb8 11. g4 a6 12. Nd4 Nxd4 13. Bxd4 b5 14. g5 Nd7 15. Bd3 b4 16. Nd5 exd5 17. exd5 f5 18. Rde1 Rf7 19. h4 Bb7 20. Bxf5 Rxf5 21. Rxe7 Ne5 22. Qe4 Qf8 23. fxe5 Rf4 24. Qe3 Rf3 25. Qe2 Qxe7 26. Qxf3 dxe5 27. Re1 Rd8 28. Rxe5 Qd6 29. Qf4 Rf8 30. Qe4 b3 31. axb3 Rf1+ 32. Kd2 Qb4+ 33. c3 Qd6 34. Bc5 Qxc5 35. Re8+ Rf8 36. Qe6+ Kh8 37. Qf7 1-0"
+    }
+  ]
+}
