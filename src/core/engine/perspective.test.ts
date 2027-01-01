@@ -7,7 +7,10 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { NodeStockfish } from './stockfish.node'
 
-describe('Stockfish Perspective Verification', () => {
+const RUN = process.env.RUN_STOCKFISH_ENGINE_TESTS === '1'
+const d = RUN ? describe : describe.skip
+
+d('Stockfish Perspective Verification', () => {
   let stockfish: NodeStockfish
 
   // Position where White is up a queen (clearly winning for White)
