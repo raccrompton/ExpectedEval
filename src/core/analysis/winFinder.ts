@@ -764,134 +764,145 @@ export async function analyzeGameForDisagreements(
     }
   }
 
-  for (let i = 0; i < positionsToAnalyze.length; i++) {
-    if (isCancelled?.()) break
-    const pos = positionsToAnalyze[i]
-    onProgress?.(i + 1, positionsToAnalyze.length)
+  try {
+    for (let i = 0; i < positionsToAnalyze.length; i++) {
+      if (isCancelled?.()) break
+      const pos = positionsToAnalyze[i]
+      onProgress?.(i + 1, positionsToAnalyze.length)
 
-    // Phase 1: obtain SF preparation for position i (reusing prefetch if present).
-    // After awaiting here, ZERO Stockfish calls are in flight.
-    let sfOutcome: SfPrefetchOutcome
-    if (prefetchedSf !== null && prefetchedSf.index === i) {
-      sfOutcome = await prefetchedSf.promise
-      prefetchedSf = null
-    } else {
-      sfOutcome = await startSfPrefetch(pos.fen, config, stockfish, isCancelled)
-    }
-
-    if (!sfOutcome.ok) {
-      const error = sfOutcome.error
-      // Caller-driven cancellation: stop entirely, no retry.
-      if (error instanceof WinFinderCancelledError) {
-        break
-      }
-      // Engine "cancelled by new request" comes through as a plain Error
-      // from concurrent SF access. Distinguish from user cancellation
-      // by re-checking the predicate before retrying.
-      const errorMessage = error instanceof Error ? error.message : String(error)
-      if (errorMessage.includes('cancelled')) {
-        if (isCancelled?.()) break
-        console.warn(`[WinFinder] Position ${i} cancelled, retrying...`)
-        await yieldToUI()
-        if (isCancelled?.()) break
+      // Phase 1: obtain SF preparation for position i (reusing prefetch if present).
+      // After awaiting here, ZERO Stockfish calls are in flight.
+      let sfOutcome: SfPrefetchOutcome
+      if (prefetchedSf !== null && prefetchedSf.index === i) {
+        sfOutcome = await prefetchedSf.promise
+        prefetchedSf = null
+      } else {
         sfOutcome = await startSfPrefetch(pos.fen, config, stockfish, isCancelled)
-        if (!sfOutcome.ok) {
-          if (sfOutcome.error instanceof WinFinderCancelledError) break
-          console.error(`[WinFinder] Retry failed for position ${i}:`, sfOutcome.error)
+      }
+
+      if (!sfOutcome.ok) {
+        const error = sfOutcome.error
+        // Caller-driven cancellation: stop entirely, no retry.
+        if (error instanceof WinFinderCancelledError) {
+          break
+        }
+        // Engine "cancelled by new request" comes through as a plain Error
+        // from concurrent SF access. Distinguish from user cancellation
+        // by re-checking the predicate before retrying.
+        const errorMessage = error instanceof Error ? error.message : String(error)
+        if (errorMessage.includes('cancelled')) {
+          if (isCancelled?.()) break
+          console.warn(`[WinFinder] Position ${i} cancelled, retrying...`)
+          await yieldToUI()
+          if (isCancelled?.()) break
+          sfOutcome = await startSfPrefetch(pos.fen, config, stockfish, isCancelled)
+          if (!sfOutcome.ok) {
+            if (sfOutcome.error instanceof WinFinderCancelledError) break
+            console.error(`[WinFinder] Retry failed for position ${i}:`, sfOutcome.error)
+            if (i % 3 === 0) await yieldToUI()
+            continue
+          }
+        } else {
+          console.error(`[WinFinder] Error analyzing position ${i}:`, error)
           if (i % 3 === 0) await yieldToUI()
           continue
         }
-      } else {
-        console.error(`[WinFinder] Error analyzing position ${i}:`, error)
-        if (i % 3 === 0) await yieldToUI()
+      }
+
+      if (isCancelled?.()) break
+
+      const prepared = sfOutcome.prepared
+
+      // Compute exact effective threshold: max(config.minDisagreement, Kth-best score).
+      // Because JS Array.prototype.sort is stable and earlier positions win ties,
+      // a later position must strictly exceed the Kth-best score to enter top-K.
+      let effectiveMin = config.minDisagreement
+      if (config.maxResults > 0 && topScores.length >= config.maxResults) {
+        const kthScore = topScores[config.maxResults - 1]
+        if (kthScore > effectiveMin) {
+          effectiveMin = kthScore
+        }
+      }
+
+      // Exact SF-spread early exit: skip Maia whenever this position can never qualify.
+      if (!canPositionQualify(prepared.preparedMoves.length, prepared.sfSpread, effectiveMin)) {
+        if (i % 3 === 0) {
+          await yieldToUI()
+        }
         continue
       }
-    }
 
-    if (isCancelled?.()) break
+      // Phase 2: launch Maia for position i and overlap SF prefetch for position i+1.
+      // Safe invariant: SF(i) has already settled above, so SF(i+1) is the ONLY
+      // Stockfish call in flight, and iteration i+1 awaits it before any new SF call.
+      const maiaPromise = completePositionWithMaia(
+        pos.fen,
+        pos.ply,
+        prepared,
+        config,
+        maia,
+        isCancelled,
+      )
 
-    const prepared = sfOutcome.prepared
-
-    // Compute exact effective threshold: max(config.minDisagreement, Kth-best score).
-    // Because JS Array.prototype.sort is stable and earlier positions win ties,
-    // a later position must strictly exceed the Kth-best score to enter top-K.
-    let effectiveMin = config.minDisagreement
-    if (config.maxResults > 0 && topScores.length >= config.maxResults) {
-      const kthScore = topScores[config.maxResults - 1]
-      if (kthScore > effectiveMin) {
-        effectiveMin = kthScore
+      if (i + 1 < positionsToAnalyze.length && !isCancelled?.()) {
+        prefetchedSf = {
+          index: i + 1,
+          promise: startSfPrefetch(
+            positionsToAnalyze[i + 1].fen,
+            config,
+            stockfish,
+            isCancelled,
+          ),
+        }
       }
-    }
 
-    // Exact SF-spread early exit: skip Maia whenever this position can never qualify.
-    if (!canPositionQualify(prepared.preparedMoves.length, prepared.sfSpread, effectiveMin)) {
+      try {
+        const disagreement = await maiaPromise
+        recordDisagreement(pos, disagreement)
+      } catch (error) {
+        if (error instanceof WinFinderCancelledError) {
+          break
+        }
+        const errorMessage = error instanceof Error ? error.message : String(error)
+        if (errorMessage.includes('cancelled')) {
+          if (isCancelled?.()) break
+          console.warn(`[WinFinder] Position ${i} cancelled, retrying...`)
+          await yieldToUI()
+          if (isCancelled?.()) break
+          try {
+            // Retry Phase 2 only — we already hold `prepared`, so Stockfish
+            // is not called concurrently with any in-flight `prefetchedSf`.
+            const disagreement = await completePositionWithMaia(
+              pos.fen,
+              pos.ply,
+              prepared,
+              config,
+              maia,
+              isCancelled,
+            )
+            recordDisagreement(pos, disagreement)
+          } catch (retryError) {
+            if (retryError instanceof WinFinderCancelledError) break
+            console.error(`[WinFinder] Retry failed for position ${i}:`, retryError)
+          }
+        } else {
+          console.error(`[WinFinder] Error analyzing position ${i}:`, error)
+        }
+      }
+
+      // Yield to UI periodically
       if (i % 3 === 0) {
         await yieldToUI()
       }
-      continue
     }
-
-    // Phase 2: launch Maia for position i and overlap SF prefetch for position i+1.
-    // Safe invariant: SF(i) has already settled above, so SF(i+1) is the ONLY
-    // Stockfish call in flight, and iteration i+1 awaits it before any new SF call.
-    const maiaPromise = completePositionWithMaia(
-      pos.fen,
-      pos.ply,
-      prepared,
-      config,
-      maia,
-      isCancelled,
-    )
-
-    if (i + 1 < positionsToAnalyze.length && !isCancelled?.()) {
-      prefetchedSf = {
-        index: i + 1,
-        promise: startSfPrefetch(
-          positionsToAnalyze[i + 1].fen,
-          config,
-          stockfish,
-          isCancelled,
-        ),
-      }
-    }
-
-    try {
-      const disagreement = await maiaPromise
-      recordDisagreement(pos, disagreement)
-    } catch (error) {
-      if (error instanceof WinFinderCancelledError) {
-        break
-      }
-      const errorMessage = error instanceof Error ? error.message : String(error)
-      if (errorMessage.includes('cancelled')) {
-        if (isCancelled?.()) break
-        console.warn(`[WinFinder] Position ${i} cancelled, retrying...`)
-        await yieldToUI()
-        if (isCancelled?.()) break
-        try {
-          // Retry Phase 2 only — we already hold `prepared`, so Stockfish
-          // is not called concurrently with any in-flight `prefetchedSf`.
-          const disagreement = await completePositionWithMaia(
-            pos.fen,
-            pos.ply,
-            prepared,
-            config,
-            maia,
-            isCancelled,
-          )
-          recordDisagreement(pos, disagreement)
-        } catch (retryError) {
-          if (retryError instanceof WinFinderCancelledError) break
-          console.error(`[WinFinder] Retry failed for position ${i}:`, retryError)
-        }
-      } else {
-        console.error(`[WinFinder] Error analyzing position ${i}:`, error)
-      }
-    }
-
-    // Yield to UI periodically
-    if (i % 3 === 0) {
-      await yieldToUI()
+  } finally {
+    // Drain any outstanding prefetched Stockfish evaluation before returning so
+    // Stockfish is guaranteed idle on cancellation or early exit (no orphaned
+    // in-flight evaluation and no unhandled rejections).
+    if (prefetchedSf !== null) {
+      const pending = prefetchedSf
+      prefetchedSf = null
+      await pending.promise.catch(() => undefined)
     }
   }
 

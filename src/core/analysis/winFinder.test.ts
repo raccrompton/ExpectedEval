@@ -1269,15 +1269,20 @@ describe('Win Finder optimizations', () => {
     // Test async cancellation while SF(N+1) prefetch and Maia(N) are both in flight
     let cancelled = false
     let maiaCallsAfterCancel = 0
+    let slowSfCalls = 0
     const slowSf: StockfishAdapter = {
       isReady: () => true,
       init: async () => {},
       evaluate: async () => {
+        slowSfCalls++
         inFlightSf++
         maxConcurrentSf = Math.max(maxConcurrentSf, inFlightSf)
-        await delayMs(25)
-        inFlightSf--
-        return { depth: 8, bestMove: 'e2e4', cp: 10, winrate: 0.5, isMate: false }
+        try {
+          await delayMs(25)
+          return { depth: 8, bestMove: 'e2e4', cp: 10, winrate: 0.5, isMate: false }
+        } finally {
+          inFlightSf--
+        }
       },
       stop: () => {},
       destroy: () => {},
@@ -1297,6 +1302,7 @@ describe('Win Finder optimizations', () => {
       destroy: () => {},
     }
 
+    inFlightSf = 0
     maxConcurrentSf = 0
     await analyzeGameForDisagreements(
       positions,
@@ -1306,8 +1312,50 @@ describe('Win Finder optimizations', () => {
       undefined,
       () => cancelled,
     )
-    // Wait briefly so any prefetched SF finishes cleanly without unhandled rejection
-    await delayMs(40)
+    // Stockfish must already be completely drained before analyzeGameForDisagreements resolves
+    expect(inFlightSf).toBe(0)
+    expect(slowSfCalls).toBe(2)
+    expect(maiaCallsAfterCancel).toBe(1)
+    expect(maxConcurrentSf).toBe(1)
+
+    // Also verify draining when the prefetched SF call rejects on cancellation
+    // (must still drain to inFlightSf === 0 with no unhandled rejection)
+    cancelled = false
+    inFlightSf = 0
+    maxConcurrentSf = 0
+    let rejectingSfCalls = 0
+    const rejectingPrefetchSf: StockfishAdapter = {
+      isReady: () => true,
+      init: async () => {},
+      evaluate: async () => {
+        rejectingSfCalls++
+        inFlightSf++
+        maxConcurrentSf = Math.max(maxConcurrentSf, inFlightSf)
+        try {
+          await delayMs(25)
+          if (rejectingSfCalls === 2) {
+            throw new Error('Evaluation cancelled')
+          }
+          return { depth: 8, bestMove: 'e2e4', cp: 10, winrate: 0.5, isMate: false }
+        } finally {
+          inFlightSf--
+        }
+      },
+      stop: () => {},
+      destroy: () => {},
+    }
+    clearWinFinderValueCache(cancelMaia)
+    maiaCallsAfterCancel = 0
+    await analyzeGameForDisagreements(
+      positions,
+      { ...DEFAULT_CONFIG, minDisagreement: 0, skipFirstPly: 0 },
+      rejectingPrefetchSf,
+      cancelMaia,
+      undefined,
+      () => cancelled,
+    )
+    expect(inFlightSf).toBe(0)
+    expect(rejectingSfCalls).toBe(2)
     expect(maiaCallsAfterCancel).toBe(1)
     expect(maxConcurrentSf).toBe(1)
   })
