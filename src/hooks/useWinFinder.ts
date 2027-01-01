@@ -169,43 +169,47 @@ export function useWinFinder(): UseWinFinderReturn {
         return
       }
 
-      // Lazily initialise Stockfish before analysis begins. This is the first
-      // point we know the user actually wants SF data, so we load it here
-      // rather than at app mount to save iOS Safari memory.
-      try {
-        await ensureStockfish()
-      } catch (sfError) {
-        const initError = sfError instanceof Error ? sfError : new Error(String(sfError))
-        setError(initError)
-        setStatus('error')
-        console.error('Win Finder: Stockfish failed to initialise:', initError)
-        return
-      }
-
-      if (shouldCancelRef.current) {
-        return
-      }
-
       isAnalyzingRef.current = true
       shouldCancelRef.current = false
-      logEngineMemory('winfinder-start')
-      setStatus('analyzing')
-      setError(null)
-      setProgress({ current: 0, total: positions.length })
-      setResult(null)
-
-      const fullConfig: WinFinderConfig = {
-        ...DEFAULT_WIN_FINDER_CONFIG,
-        ...config,
-      }
-
-      const onProgress = (current: number, total: number) => {
-        if (!shouldCancelRef.current) {
-          setProgress({ current, total })
-        }
-      }
 
       try {
+        // Lazily initialise Stockfish before analysis begins. This is the first
+        // point we know the user actually wants SF data, so we load it here
+        // rather than at app mount to save iOS Safari memory.
+        try {
+          await ensureStockfish()
+        } catch (sfError) {
+          if (shouldCancelRef.current) {
+            return
+          }
+          const initError = sfError instanceof Error ? sfError : new Error(String(sfError))
+          setError(initError)
+          setStatus('error')
+          console.error('Win Finder: Stockfish failed to initialise:', initError)
+          return
+        }
+
+        if (shouldCancelRef.current) {
+          return
+        }
+
+        logEngineMemory('winfinder-start')
+        setStatus('analyzing')
+        setError(null)
+        setProgress({ current: 0, total: positions.length })
+        setResult(null)
+
+        const fullConfig: WinFinderConfig = {
+          ...DEFAULT_WIN_FINDER_CONFIG,
+          ...config,
+        }
+
+        const onProgress = (current: number, total: number) => {
+          if (!shouldCancelRef.current) {
+            setProgress({ current, total })
+          }
+        }
+
         const winFinderResult = await analyzeGameForDisagreements(
           positions,
           fullConfig,
@@ -217,7 +221,6 @@ export function useWinFinder(): UseWinFinderReturn {
 
         // Check if cancelled
         if (shouldCancelRef.current) {
-          isAnalyzingRef.current = false
           setStatus('idle')
           return
         }
@@ -228,7 +231,6 @@ export function useWinFinder(): UseWinFinderReturn {
         logEngineMemory('winfinder-end')
       } catch (err) {
         if (shouldCancelRef.current) {
-          isAnalyzingRef.current = false
           setStatus('idle')
           return
         }
