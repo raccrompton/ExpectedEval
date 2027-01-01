@@ -114,8 +114,10 @@ export function parseAnnotations(comment: string): ParsedAnnotations {
         result.prob = clamp(numericValue, 0, 1)
         break
       case 'eval':
-        // Evaluation (winrate) should be between 0 and 1
-        result.eval = clamp(numericValue, 0, 1)
+        // Other PGN tools use %eval for pawn scores, which can fall outside [0, 1].
+        if (numericValue >= 0 && numericValue <= 1) {
+          result.eval = numericValue
+        }
         break
       case 'ew':
         // Expected Winrate should be between 0 and 1

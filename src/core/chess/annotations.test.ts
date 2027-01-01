@@ -25,6 +25,16 @@ import {
 // ============================================================================
 
 describe('parseAnnotations', () => {
+  it.each(['-1.5', '3.2', '#3', '#-2'])('ignores non-winrate eval %s', (score) => {
+    expect(parseAnnotations(`[%eval ${score}]`).eval).toBeUndefined()
+  })
+
+  it.each([0, 0.52, 1])('round-trips eval winrate %s', (winrate) => {
+    const comment = serializeAnnotations({ eval: winrate })
+    expect(comment).toBe(`[%eval ${winrate}]`)
+    expect(parseAnnotations(comment).eval).toBe(winrate)
+  })
+
   /**
    * Test: Basic annotation parsing
    * Verify that we can parse a comment with all annotation types.
