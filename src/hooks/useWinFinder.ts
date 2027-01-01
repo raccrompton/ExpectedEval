@@ -120,13 +120,24 @@ export function useWinFinder(): UseWinFinderReturn {
   const [progress, setProgress] = useState<WinFinderProgress | null>(null)
   const [error, setError] = useState<Error | null>(null)
 
-  // Never leave a published benchmark result on `window` after unmount.
-  useEffect(() => clearLastWinFinderResult, [])
+  // Monotonic run token incremented on every run start, reset, and unmount so
+  // stale/cancelled runs can never overwrite state or block a newer run.
+  const runIdRef = useRef(0)
+  // Run ID of the currently active analysis, or null when idle/reset/unmounted.
+  const activeRunIdRef = useRef<number | null>(null)
+  // Track mount state to prevent starting or committing work after unmount.
+  const isMountedRef = useRef(true)
 
-  // Track if we're currently analyzing to prevent duplicate calls
-  const isAnalyzingRef = useRef(false)
-  // Track if analysis should be cancelled
-  const shouldCancelRef = useRef(false)
+  // Cancel any in-flight work and clear any published benchmark result on unmount.
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+      runIdRef.current += 1
+      activeRunIdRef.current = null
+      clearLastWinFinderResult()
+    }
+  }, [])
 
   // Stockfish is lazily initialised — the button is enabled once Maia is ready
   // and the user has a game loaded. Clicking Analyze Game will trigger
@@ -141,8 +152,8 @@ export function useWinFinder(): UseWinFinderReturn {
    */
   const analyze = useCallback(
     async (positions: PositionInput[], config?: Partial<WinFinderConfig>) => {
-      // Prevent duplicate calls
-      if (isAnalyzingRef.current) {
+      // Ignore calls after unmount or while another run is still active
+      if (!isMountedRef.current || activeRunIdRef.current !== null) {
         return
       }
 
@@ -169,56 +180,59 @@ export function useWinFinder(): UseWinFinderReturn {
         return
       }
 
-      // Lazily initialise Stockfish before analysis begins. This is the first
-      // point we know the user actually wants SF data, so we load it here
-      // rather than at app mount to save iOS Safari memory.
+      const runId = ++runIdRef.current
+      activeRunIdRef.current = runId
+      const isCancelled = () => !isMountedRef.current || runIdRef.current !== runId
+
       try {
-        await ensureStockfish()
-      } catch (sfError) {
-        const initError = sfError instanceof Error ? sfError : new Error(String(sfError))
-        setError(initError)
-        setStatus('error')
-        console.error('Win Finder: Stockfish failed to initialise:', initError)
-        return
-      }
-
-      if (shouldCancelRef.current) {
-        return
-      }
-
-      isAnalyzingRef.current = true
-      shouldCancelRef.current = false
-      logEngineMemory('winfinder-start')
-      setStatus('analyzing')
-      setError(null)
-      setProgress({ current: 0, total: positions.length })
-      setResult(null)
-
-      const fullConfig: WinFinderConfig = {
-        ...DEFAULT_WIN_FINDER_CONFIG,
-        ...config,
-      }
-
-      const onProgress = (current: number, total: number) => {
-        if (!shouldCancelRef.current) {
-          setProgress({ current, total })
+        // Lazily initialise Stockfish before analysis begins. This is the first
+        // point we know the user actually wants SF data, so we load it here
+        // rather than at app mount to save iOS Safari memory.
+        try {
+          await ensureStockfish()
+        } catch (sfError) {
+          if (isCancelled()) {
+            return
+          }
+          const initError = sfError instanceof Error ? sfError : new Error(String(sfError))
+          setError(initError)
+          setStatus('error')
+          console.error('Win Finder: Stockfish failed to initialise:', initError)
+          return
         }
-      }
 
-      try {
+        if (isCancelled()) {
+          return
+        }
+
+        logEngineMemory('winfinder-start')
+        setStatus('analyzing')
+        setError(null)
+        setProgress({ current: 0, total: positions.length })
+        setResult(null)
+
+        const fullConfig: WinFinderConfig = {
+          ...DEFAULT_WIN_FINDER_CONFIG,
+          ...config,
+        }
+
+        const onProgress = (current: number, total: number) => {
+          if (!isCancelled()) {
+            setProgress({ current, total })
+          }
+        }
+
         const winFinderResult = await analyzeGameForDisagreements(
           positions,
           fullConfig,
           stockfish,
           maia,
           onProgress,
-          () => shouldCancelRef.current,
+          isCancelled,
         )
 
-        // Check if cancelled
-        if (shouldCancelRef.current) {
-          isAnalyzingRef.current = false
-          setStatus('idle')
+        // Ignore stale results if reset, superseded by a newer run, or unmounted
+        if (isCancelled()) {
           return
         }
 
@@ -227,9 +241,7 @@ export function useWinFinder(): UseWinFinderReturn {
         setStatus('complete')
         logEngineMemory('winfinder-end')
       } catch (err) {
-        if (shouldCancelRef.current) {
-          isAnalyzingRef.current = false
-          setStatus('idle')
+        if (isCancelled()) {
           return
         }
 
@@ -238,7 +250,9 @@ export function useWinFinder(): UseWinFinderReturn {
         setStatus('error')
         console.error('Win Finder analysis failed:', analysisError)
       } finally {
-        isAnalyzingRef.current = false
+        if (activeRunIdRef.current === runId) {
+          activeRunIdRef.current = null
+        }
       }
     },
     [stockfish, maia, isInitialized, ensureStockfish]
@@ -248,7 +262,11 @@ export function useWinFinder(): UseWinFinderReturn {
    * Reset hook state to idle.
    */
   const reset = useCallback(() => {
-    shouldCancelRef.current = true
+    runIdRef.current += 1
+    activeRunIdRef.current = null
+    if (!isMountedRef.current) {
+      return
+    }
     publishLastWinFinderResult(undefined)
     setResult(null)
     setStatus('idle')
