@@ -160,10 +160,12 @@ export async function buildTree(
 
   // Maia returns value from side-to-move's perspective.
   // Normalize to root player's perspective using the same pattern as SF.
+  // Terminal positions (checkmate/stalemate) use the exact game result.
   const rootFenTurn = getTurnFromFen(rootFen)
+  const rootValue = getTerminalEvaluation(rootFen)?.winrate ?? rootMaiaEval.value
   const normalizedMaiaValue = rootFenTurn === actualRootTurn
-    ? rootMaiaEval.value
-    : 1 - rootMaiaEval.value
+    ? rootValue
+    : 1 - rootValue
 
   // Create the root node (sfWinrate/sfCp are null until Phase 3)
   const root: TreeNode = {
@@ -273,10 +275,12 @@ async function expandNodeWithMaia(
 
     // Maia returns value from side-to-move's perspective.
     // Normalize to root player's perspective using the same pattern as SF.
+    // Terminal positions (checkmate/stalemate) use the exact game result.
     const childTurn = getTurnFromFen(newFen)
+    const childValue = getTerminalEvaluation(newFen)?.winrate ?? childMaiaEval.value
     const normalizedChildValue = childTurn === rootTurn
-      ? childMaiaEval.value
-      : 1 - childMaiaEval.value
+      ? childValue
+      : 1 - childValue
 
     // Calculate cumulative probability
     const cumProb = node.cumulativeProbability * probability
@@ -374,6 +378,13 @@ export async function batchEvaluateWithStockfish(
   const results = new Map<string, { winrate: number; cp: number }>()
 
   for (const [fen] of positions) {
+    // Terminal positions have an exact result; no engine call needed.
+    const terminal = getTerminalEvaluation(fen)
+    if (terminal) {
+      results.set(fen, terminal)
+      continue
+    }
+
     const sfResult = await stockfish.evaluate(fen, {
       depth: fullConfig.stockfishDepth,
     })
@@ -476,6 +487,46 @@ export function getTurnFromFen(fen: string): 'w' | 'b' {
     )
   }
   return turn
+}
+
+/** Centipawn value used to represent a delivered checkmate. */
+export const CHECKMATE_CP = 10000
+
+/**
+ * Exact evaluation of a terminal position (checkmate or stalemate).
+ *
+ * Follows the engine conventions (docs/perspective.md):
+ * - `winrate` is from the SIDE-TO-MOVE's perspective
+ *   (checkmate: 0, the side to move has lost; stalemate: 0.5)
+ * - `cp` is from WHITE's perspective
+ *   (White mated: -CHECKMATE_CP, Black mated: +CHECKMATE_CP, stalemate: 0)
+ *
+ * Other draws (insufficient material, repetition, 50-move rule) are not
+ * treated as terminal here.
+ *
+ * @param fen - Position FEN
+ * @returns Exact evaluation, or null if the position is not checkmate/stalemate
+ *   (or the FEN is invalid)
+ */
+export function getTerminalEvaluation(
+  fen: string
+): { winrate: number; cp: number } | null {
+  const setupResult = parseFen(fen)
+  if (!setupResult.isOk) return null
+  const chessResult = Chess.fromSetup(setupResult.value)
+  if (!chessResult.isOk) return null
+  const pos = chessResult.value
+
+  if (pos.isCheckmate()) {
+    return {
+      winrate: 0,
+      cp: pos.turn === 'white' ? -CHECKMATE_CP : CHECKMATE_CP,
+    }
+  }
+  if (pos.isStalemate()) {
+    return { winrate: 0.5, cp: 0 }
+  }
+  return null
 }
 
 /**
