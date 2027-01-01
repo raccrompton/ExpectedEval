@@ -21,9 +21,18 @@
  * --deterministic: Stockfish uses min(cores-1, 4) threads, and multi-threaded
  * search is non-deterministic even at fixed depth, so results can differ
  * between identical runs (ordering, and positions crossing minDisagreement).
- * This flag reports navigator.hardwareConcurrency = 1 to the page so SF runs
- * single-threaded (ONNX also drops to 1 thread). Use it for both baseline and
- * candidate when checking equivalence; timings are then not production-like.
+ * This flag reports navigator.hardwareConcurrency = 1 on the main thread so
+ * Stockfish runs single-threaded. It does NOT force single-threaded Maia: Maia's
+ * ONNX runtime runs inside a Web Worker, which this override does not reach.
+ * Use it for both baseline and candidate when checking equivalence; timings
+ * are then not production-like.
+ *
+ * The harness always sets window.__expectedEvalBenchmarkMode = true via an init
+ * script; useWinFinder only publishes window.__lastWinFinderResult when that
+ * opt-in flag is present.
+ *
+ * A run fails if any "[WinFinder] Error analyzing position" console error is
+ * seen, so per-position engine errors can't masquerade as fast successful runs.
  */
 import { spawn, execSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -34,6 +43,8 @@ import { chromium } from 'playwright'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const GAMES_FILE = path.join(ROOT, 'benchmarks', 'winfinder-games.json')
+
+const WINFINDER_POSITION_ERROR = /\[WinFinder\] Error analyzing position/
 
 const log = (...a) => console.log(`[${new Date().toISOString().slice(11, 19)}]`, ...a)
 
@@ -50,8 +61,9 @@ function usage(code = 0) {
   --runs <n>          Runs per game (default: 1); median is reported
   --timeout-ms <ms>   Per-run analysis timeout (default: 900000)
   --port <n>          First port to try when spawning next start (default: 3137)
-  --deterministic     Force single-threaded engines (hardwareConcurrency=1) so
-                      results are reproducible; use for equivalence checks
+  --deterministic     Force single-threaded Stockfish (main-thread
+                      hardwareConcurrency=1) so SF results are reproducible;
+                      use for equivalence checks (Maia worker is unaffected)
   -h, --help          Show this help`)
   process.exit(code)
 }
@@ -258,10 +270,21 @@ function reportProgress(text) {
 async function runOnce(page, url, game, opts) {
   lastLoggedDecile = -1
   const errors = []
+  const positionErrors = []
   let crashed = false
   const onPageError = (e) => errors.push(`pageerror: ${e.message}`)
   const onConsole = (m) => {
-    if (m.type() === 'error') errors.push(`console.error: ${m.text().slice(0, 500)}`)
+    if (m.type() !== 'error') return
+    const text = m.text()
+    errors.push(`console.error: ${text.slice(0, 500)}`)
+    if (WINFINDER_POSITION_ERROR.test(text)) positionErrors.push(text.slice(0, 500))
+  }
+  const assertNoPositionErrors = () => {
+    if (positionErrors.length > 0) {
+      throw new Error(
+        `${positionErrors.length} per-position Win Finder error(s); first: ${positionErrors[0]}`,
+      )
+    }
   }
   const onCrash = () => { crashed = true }
   page.on('pageerror', onPageError)
@@ -304,6 +327,7 @@ async function runOnce(page, url, game, opts) {
     let state
     for (;;) {
       if (crashed) throw new Error('Page crashed during analysis (likely OOM)')
+      assertNoPositionErrors()
       state = await page.evaluate(() => {
         const text = (id) => document.querySelector(`[data-testid="${id}"]`)?.textContent?.trim() ?? null
         const visible = (id) => {
@@ -329,6 +353,7 @@ async function runOnce(page, url, game, opts) {
       await new Promise((r) => setTimeout(r, 100))
     }
     const wallClockMs = Date.now() - t0
+    assertNoPositionErrors()
     if (lastProgress && process.stdout.isTTY) process.stdout.write('\n')
 
     const { result, heapMB } = await page.evaluate(() => ({
@@ -402,8 +427,12 @@ async function main() {
   log(`Launching Chromium (${executablePath})...`)
   browser = await chromium.launch({ headless: true, executablePath })
   const context = await browser.newContext({ viewport: { width: 1600, height: 1000 } })
+  // Explicit opt-in so useWinFinder publishes window.__lastWinFinderResult.
+  await context.addInitScript(() => {
+    window.__expectedEvalBenchmarkMode = true
+  })
   if (opts.deterministic) {
-    log('Deterministic mode: reporting navigator.hardwareConcurrency = 1 (single-threaded SF)')
+    log('Deterministic mode: reporting main-thread navigator.hardwareConcurrency = 1 (single-threaded SF; Maia worker unaffected)')
     await context.addInitScript(() => {
       Object.defineProperty(Navigator.prototype, 'hardwareConcurrency', { get: () => 1, configurable: true })
     })

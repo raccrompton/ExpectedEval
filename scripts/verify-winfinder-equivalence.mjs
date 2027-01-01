@@ -5,13 +5,17 @@
  *
  * Usage:
  *   node scripts/verify-winfinder-equivalence.mjs --baseline a.json --candidate b.json
- *     [--tolerance 1e-6] [--check-all-moves] [--max-diffs 20]
+ *     [--tolerance 1e-6] [--game id[,id...]] [--max-diffs 20]
  *
- * Exits 0 only if every game present in both files is 100% equivalent.
+ * Exits 0 only if:
+ *   - every baseline game (or every --game id) is present in the candidate,
+ *   - no run in either file failed, and no multi-run game diverged across runs,
+ *   - every compared game is 100% equivalent.
  *
- * Per-move checks on allMoves (uci, sfRank, maiaRank, sfWinrate, maiaWinrate)
- * always run for every reported position. --check-all-moves additionally
- * compares each allMoves entry's SAN (`move`) field.
+ * For every reported position, compares fen, ply, path, playedMove,
+ * disagreementScore, description, and EVERY MoveRanking field (move, uci,
+ * sfWinrate, sfRank, maiaWinrate, maiaRank) on sfTopMove, maiaTopMove and each
+ * allMoves entry. Floating-point fields use --tolerance; everything else is exact.
  */
 import { readFileSync } from 'node:fs'
 
@@ -21,14 +25,15 @@ function usage(code = 0) {
   --baseline <path>   Baseline benchmark JSON
   --candidate <path>  Candidate benchmark JSON
   --tolerance <num>   Absolute tolerance for floating-point fields (default: 1e-6)
-  --check-all-moves   Also compare SAN of every allMoves entry
+  --game <id>         Only verify these game ids (repeatable or comma-separated);
+                      without it, every baseline game must exist in candidate
   --max-diffs <n>     Max mismatches printed per game (default: 20)
   -h, --help          Show this help`)
   process.exit(code)
 }
 
 function parseArgs(argv) {
-  const opts = { baseline: null, candidate: null, tolerance: 1e-6, checkAllMoves: false, maxDiffs: 20 }
+  const opts = { baseline: null, candidate: null, tolerance: 1e-6, games: [], maxDiffs: 20 }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     const eq = arg.indexOf('=')
@@ -57,7 +62,9 @@ function parseArgs(argv) {
         opts.maxDiffs = n
         break
       }
-      case '--check-all-moves': opts.checkAllMoves = true; break
+      case '--game':
+        opts.games.push(...value().split(',').map((g) => g.trim()).filter(Boolean))
+        break
       case '-h': case '--help': usage(0); break
       default:
         console.error(`Unknown argument: ${arg}`)
@@ -106,6 +113,19 @@ function compareResults(base, cand, opts) {
     const d = Math.abs(a - b)
     if (d > tol) diffs.push(`${where}: baseline=${a} candidate=${b} |Δ|=${d.toExponential(3)} > ${tol}`)
   }
+  /** Compare every MoveRanking field. */
+  const ranking = (where, a, b) => {
+    if (!a || !b) {
+      if (a !== b) diffs.push(`${where}: baseline=${JSON.stringify(a)} candidate=${JSON.stringify(b)}`)
+      return
+    }
+    exact(`${where}.move`, a.move, b.move)
+    exact(`${where}.uci`, a.uci, b.uci)
+    near(`${where}.sfWinrate`, a.sfWinrate, b.sfWinrate)
+    exact(`${where}.sfRank`, a.sfRank, b.sfRank)
+    near(`${where}.maiaWinrate`, a.maiaWinrate, b.maiaWinrate)
+    exact(`${where}.maiaRank`, a.maiaRank, b.maiaRank)
+  }
 
   exact('analyzedPositions', base.analyzedPositions, cand.analyzedPositions)
 
@@ -120,28 +140,18 @@ function compareResults(base, cand, opts) {
     const at = `positions[${i}]`
     exact(`${at}.ply`, a.ply, b.ply)
     exact(`${at}.fen`, a.fen, b.fen)
-    exact(`${at}.sfTopMove.uci`, a.sfTopMove?.uci, b.sfTopMove?.uci)
-    exact(`${at}.sfTopMove.move`, a.sfTopMove?.move, b.sfTopMove?.move)
-    exact(`${at}.maiaTopMove.uci`, a.maiaTopMove?.uci, b.maiaTopMove?.uci)
-    exact(`${at}.maiaTopMove.move`, a.maiaTopMove?.move, b.maiaTopMove?.move)
+    exact(`${at}.path`, JSON.stringify(a.path), JSON.stringify(b.path))
+    exact(`${at}.playedMove`, a.playedMove, b.playedMove)
     near(`${at}.disagreementScore`, a.disagreementScore, b.disagreementScore)
-    near(`${at}.sfTopMove.sfWinrate`, a.sfTopMove?.sfWinrate, b.sfTopMove?.sfWinrate)
-    near(`${at}.maiaTopMove.maiaWinrate`, a.maiaTopMove?.maiaWinrate, b.maiaTopMove?.maiaWinrate)
     exact(`${at}.description`, a.description, b.description)
+    ranking(`${at}.sfTopMove`, a.sfTopMove, b.sfTopMove)
+    ranking(`${at}.maiaTopMove`, a.maiaTopMove, b.maiaTopMove)
 
     const am = a.allMoves ?? []
     const bm = b.allMoves ?? []
     exact(`${at}.allMoves.length`, am.length, bm.length)
     const m = Math.min(am.length, bm.length)
-    for (let j = 0; j < m; j++) {
-      const mt = `${at}.allMoves[${j}]`
-      exact(`${mt}.uci`, am[j].uci, bm[j].uci)
-      if (opts.checkAllMoves) exact(`${mt}.move`, am[j].move, bm[j].move)
-      exact(`${mt}.sfRank`, am[j].sfRank, bm[j].sfRank)
-      exact(`${mt}.maiaRank`, am[j].maiaRank, bm[j].maiaRank)
-      near(`${mt}.sfWinrate`, am[j].sfWinrate, bm[j].sfWinrate)
-      near(`${mt}.maiaWinrate`, am[j].maiaWinrate, bm[j].maiaWinrate)
-    }
+    for (let j = 0; j < m; j++) ranking(`${at}.allMoves[${j}]`, am[j], bm[j])
   }
   return diffs
 }
@@ -172,22 +182,41 @@ function main() {
 
   const baseById = new Map(baseline.games.map((g) => [g.id, g]))
   const candById = new Map(candidate.games.map((g) => [g.id, g]))
-  const shared = [...baseById.keys()].filter((id) => candById.has(id))
-  const onlyBase = [...baseById.keys()].filter((id) => !candById.has(id))
-  const onlyCand = [...candById.keys()].filter((id) => !baseById.has(id))
+  const filtered = opts.games.length > 0
+  const wanted = filtered ? [...new Set(opts.games)] : [...baseById.keys()]
+  const shared = wanted.filter((id) => baseById.has(id) && candById.has(id))
+  const missingBase = filtered ? wanted.filter((id) => !baseById.has(id)) : []
+  const missingCand = wanted.filter((id) => baseById.has(id) && !candById.has(id))
+  const onlyCand = [...candById.keys()].filter((id) => !baseById.has(id) && (!filtered || wanted.includes(id)))
 
   console.log(`Baseline:  ${opts.baseline} (${baseline.git?.sha?.slice(0, 10) ?? '?'}${baseline.git?.dirty ? '+dirty' : ''}, ${baseline.timestamp ?? '?'})`)
   console.log(`Candidate: ${opts.candidate} (${candidate.git?.sha?.slice(0, 10) ?? '?'}${candidate.git?.dirty ? '+dirty' : ''}, ${candidate.timestamp ?? '?'})`)
-  console.log(`Tolerance: ${opts.tolerance}${opts.checkAllMoves ? ', checking all-move SAN' : ''}\n`)
+  console.log(`Tolerance: ${opts.tolerance}${filtered ? `, games: ${wanted.join(', ')}` : ''}\n`)
   const nonDet = [['baseline', baseline], ['candidate', candidate]].filter(([, d]) => !d.deterministic).map(([n]) => n)
   if (nonDet.length) {
     console.log(`WARNING: ${nonDet.join(' and ')} not recorded with --deterministic; multi-threaded Stockfish`)
     console.log('         is non-deterministic, so mismatches may be run-to-run noise rather than regressions.\n')
   }
-  if (onlyBase.length) console.log(`Skipped (baseline only): ${onlyBase.join(', ')}`)
   if (onlyCand.length) console.log(`Skipped (candidate only): ${onlyCand.join(', ')}`)
 
+  // Structural failures: missing games, failed runs, runs diverging from each other.
+  const problems = []
+  for (const id of missingBase) problems.push(`game ${id} requested via --game but missing from baseline`)
+  for (const id of missingCand) problems.push(`game ${id} present in baseline but missing from candidate`)
+  for (const [label, byId] of [['baseline', baseById], ['candidate', candById]]) {
+    for (const id of shared) {
+      const g = byId.get(id)
+      const runs = Array.isArray(g.runs) ? g.runs : []
+      const failedRuns = runs.filter((r) => !r.ok)
+      for (const r of failedRuns) problems.push(`${label} ${id} run ${r.run ?? '?'} failed: ${r.error ?? 'unknown error'}`)
+      if (g.deterministicAcrossRuns === false) {
+        problems.push(`${label} ${id}: results diverged across ${runs.length} runs`)
+      }
+    }
+  }
+
   if (shared.length === 0) {
+    for (const p of problems) console.error(`  - ${p}`)
     console.error('No games in common between baseline and candidate — nothing verified.')
     process.exit(1)
   }
@@ -247,6 +276,11 @@ function main() {
   printTable(rows)
   console.log('\nSpeedup = (baselineMs - candidateMs) / baselineMs, using median calculationTimeMs.')
 
+  if (problems.length) {
+    console.log('\nRUN PROBLEMS:')
+    for (const p of problems) console.log(`  - ${p}`)
+  }
+
   if (failures.length) {
     console.log('\nMISMATCHES:')
     for (const f of failures) {
@@ -254,7 +288,12 @@ function main() {
       for (const d of f.diffs.slice(0, opts.maxDiffs)) console.log(`    - ${d}`)
       if (f.diffs.length > opts.maxDiffs) console.log(`    ... and ${f.diffs.length - opts.maxDiffs} more`)
     }
-    console.log(`\nFAIL: ${failures.length}/${shared.length} game(s) not equivalent.`)
+  }
+  if (failures.length || problems.length) {
+    const parts = []
+    if (failures.length) parts.push(`${failures.length}/${shared.length} game(s) not equivalent`)
+    if (problems.length) parts.push(`${problems.length} run problem(s)`)
+    console.log(`\nFAIL: ${parts.join('; ')}.`)
     process.exit(1)
   }
   console.log(`\nPASS: ${shared.length}/${shared.length} game(s) 100% equivalent.`)

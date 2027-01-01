@@ -11,7 +11,7 @@
  * - Result state management
  */
 
-import { useState, useCallback, useRef } from 'react'
+import { useState, useCallback, useRef, useEffect } from 'react'
 import { useEngines } from '@/contexts'
 import { logEngineMemory } from '@/core/engine'
 import {
@@ -30,17 +30,30 @@ export type WinFinderStatus = 'idle' | 'analyzing' | 'complete' | 'error'
 /**
  * Window augmentation used by the real-browser benchmark harness
  * (scripts/benchmark-winfinder.mjs) to read the raw result of the most
- * recent completed Win Finder analysis.
+ * recent completed Win Finder analysis. The harness opts in by setting
+ * `__expectedEvalBenchmarkMode = true` via an init script.
  */
-type WindowWithWinFinderResult = Window & { __lastWinFinderResult?: WinFinderResult }
+type WindowWithWinFinderResult = Window & {
+  __expectedEvalBenchmarkMode?: boolean
+  __lastWinFinderResult?: WinFinderResult
+}
 
 /**
  * Publish (or clear) the last Win Finder result on `window` for benchmarking.
- * No-op during SSR.
+ * Only active when the benchmark harness has explicitly opted in, so normal
+ * sessions never retain results on `window`. No-op during SSR.
  */
 function publishLastWinFinderResult(value: WinFinderResult | undefined): void {
   if (typeof window === 'undefined') return
-  ;(window as WindowWithWinFinderResult).__lastWinFinderResult = value
+  const w = window as WindowWithWinFinderResult
+  if (w.__expectedEvalBenchmarkMode !== true) return
+  w.__lastWinFinderResult = value
+}
+
+/** Remove any published benchmark result from `window`. No-op during SSR. */
+function clearLastWinFinderResult(): void {
+  if (typeof window === 'undefined') return
+  delete (window as WindowWithWinFinderResult).__lastWinFinderResult
 }
 
 /**
@@ -106,6 +119,9 @@ export function useWinFinder(): UseWinFinderReturn {
   const [status, setStatus] = useState<WinFinderStatus>('idle')
   const [progress, setProgress] = useState<WinFinderProgress | null>(null)
   const [error, setError] = useState<Error | null>(null)
+
+  // Never leave a published benchmark result on `window` after unmount.
+  useEffect(() => clearLastWinFinderResult, [])
 
   // Track if we're currently analyzing to prevent duplicate calls
   const isAnalyzingRef = useRef(false)
